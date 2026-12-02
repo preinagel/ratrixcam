@@ -247,10 +247,19 @@ B and C differ only by name string. B has an extra H.264 stream and no 800x600. 
   can be chosen). The dev branch asked for draft code for a read-only rig check, items
   1 (inventory) and 2 (image check in auto) only, using nothing beyond the standard
   library, OpenCV and numpy.
-- `uvc/rig_check.py`: inventory from `system_profiler` text (kind by vendor, product and
-  name string; location; expected OpenCV index = sort order of SPCameraDataType Unique IDs,
-  which matched the marker identification on 16 cameras on two rigs) and per-index
-  luminance statistics in auto. No control writes, no USB library. No ~/Desktop/temp refusal
-  (the user: that folder is no test of whether the recorder runs); prints a reminder.
-- Offline test: `uvc/offline_tests/test_rig_check.py` (synthetic reports, fake cv2; 16
-  checks). Not yet run on hardware (lab rig on loan).
+- User's design rule (2026-12-02): a generic tool reports facts about ANY camera; no
+  thresholds or logic hardwired to the three models we happen to have. Knowledge of tested
+  models is annotation only (A and C tested and validated; B tested, not recommended).
+- `uvc/rig_check.py`: inventory from `system_profiler` text (name, vendor:product, serial,
+  USB location; expected OpenCV index = sort order of SPCameraDataType Unique IDs, which
+  matched the marker identification on 16 cameras on two rigs; untested with webcams or
+  built-in cameras present). Image check in auto: fps, Y stats, noise, 256-level histograms
+  of Y and of each colour channel (full in --json; coarse with --hist), and top/bottom
+  pile-ups found from the histogram alone (`pile_up`; parameters at the top of the file).
+  No control writes, no USB library, no ~/Desktop/temp refusal (prints a reminder).
+- Pile-up rule checked on the deployment PNG stills (files only, kind C): finds 253-255 where
+  pixels clip, none on unclipped pictures, black floors at 0-10. Fixed: share counts all
+  pixels at/beyond the pile-up's inner edge; a pile-up must lie in its own half of the
+  levels. The A/B pile-up at 244 is covered only synthetically (no A/B pictures exist).
+- Offline test: `uvc/offline_tests/test_rig_check.py` (synthetic reports and histograms,
+  fake cv2; 27 checks). Not yet run on hardware (lab rig on loan).
