@@ -241,3 +241,16 @@ B and C differ only by name string. B has an extra H.264 stream and no 800x600. 
   PNG decoded without OpenCV).
 - General findings in `uvc/DIM_LIGHT_FINDINGS.md`. Next useful run: with an animal in view,
   and exposures under 2 ms for bright views (`--exposures 5 10 20 50`).
+
+## Rig check draft for the dev branch (2026-12-02)
+- User decision: exposure control is left out of release 1.0 (auto mode until good settings
+  can be chosen). The dev branch asked for draft code for a read-only rig check, items
+  1 (inventory) and 2 (image check in auto) only, using nothing beyond the standard
+  library, OpenCV and numpy.
+- `uvc/rig_check.py`: inventory from `system_profiler` text (kind by vendor, product and
+  name string; location; expected OpenCV index = sort order of SPCameraDataType Unique IDs,
+  which matched the marker identification on 16 cameras on two rigs) and per-index
+  luminance statistics in auto. No control writes, no USB library. No ~/Desktop/temp refusal
+  (the user: that folder is no test of whether the recorder runs); prints a reminder.
+- Offline test: `uvc/offline_tests/test_rig_check.py` (synthetic reports, fake cv2; 16
+  checks). Not yet run on hardware (lab rig on loan).
