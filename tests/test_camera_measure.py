@@ -109,6 +109,16 @@ def test_no_frame_at_all_is_none():
     assert server.measure_camera(cap, seconds=0.2, first_frame_wait=0.2) is None
 
 
+def test_a_camera_that_stops_delivering_is_given_up_on_only_when_asked():
+    cap = capture(FakeCapture(fps=50, width=64, height=48, frames=10))  # ten frames, then silence
+    started = time.monotonic()
+    assert server.measure_camera(cap, seconds=3.0, first_frame_wait=0.2, give_up_after=0.3) is None
+    assert time.monotonic() - started < 1.5  # abandoned at the give-up, not at the 3-s deadline
+    cap = capture(FakeCapture(fps=50, width=64, height=48, frames=10))
+    m = server.measure_camera(cap, seconds=0.6, first_frame_wait=0.2)  # the server's warm-up: runs to its deadline as before
+    assert m is not None and m.frames == 10
+
+
 def test_the_first_frame_is_awaited_for_its_own_allowance():
     fake = FakeCapture(fps=50, width=64, height=48)
     fake.next_at += 0.4  # a slow starter: the first frame comes after 0.4 s

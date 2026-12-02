@@ -365,6 +365,7 @@ def measure_camera(
     on_frame: Callable[[MatLike], None] | None = None,
     still_every: float = 1.0,
     first_frame_wait: float = FIRST_FRAME_WAIT,
+    give_up_after: float | None = None,
 ) -> Measured | None:
     """Read and discard frames for about `seconds` and return what the camera really delivers:
     the rate as the distinct frames that arrived, less one, over the span from the first to
@@ -377,8 +378,11 @@ def measure_camera(
     writes nothing when the size is wrong; so the writer gets these. A frame identical to
     the one before is a backend handing back its latest frame again and is not counted. The
     first frame is awaited for first_frame_wait; the warm-up is counted from it. None when
-    no frame arrived, and a rate of 0 when only one did: neither is a camera to record from. on_frame, when given, receives a frame every still_every seconds,
-    so the camera's still can be kept fresh while this takes its time."""
+    no frame arrived, and a rate of 0 when only one did: neither is a camera to record from.
+    With give_up_after, None also when the camera delivered and then delivered nothing for
+    that long: the measurement is abandoned there instead of running to its deadline.
+    on_frame, when given, receives a frame every still_every seconds, so the camera's still
+    can be kept fresh while this takes its time."""
     reported_fps = capture.get(cv2.CAP_PROP_FPS)
     reported_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
     reported_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -390,6 +394,8 @@ def measure_camera(
     deadline = time.monotonic() + first_frame_wait
     while time.monotonic() < deadline:
         ok, frame = capture.read()
+        if give_up_after is not None and previous is not None and time.monotonic() - last > give_up_after:
+            return None  # the camera stopped delivering
         if not ok:
             time.sleep(0.01)  # a camera returning nothing would otherwise spin this loop until the deadline
             continue

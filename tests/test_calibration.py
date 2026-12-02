@@ -3,6 +3,7 @@ accepts from it, and the measurement of one camera on its own."""
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -97,10 +98,41 @@ def test_a_camera_is_measured_on_its_own_and_its_entry_names_the_mode_requested(
 def test_a_camera_that_does_not_open_is_left_out_and_the_file_still_written(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     config, config_path = make_config(tmp_path)
     monkeypatch.setattr("ratrixcam_calibrate.cv2.VideoCapture", lambda index: OpenableFakeCapture(opened=False, fps=50, width=64, height=48))
-    calibration = calibrate.calibrate(config, str(config_path), discard=0.1, measure=0.1)
+    calibration = calibrate.calibrate(config, str(config_path), discard=0.1, measure=0.1, retry_pause=0)
     assert calibration.cameras == [] and calibration.config_file == "camera_config_in_use.json"
-    assert "WARNING: camera subj001_cam1 did not open at index 0; left out of the calibration" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "WARNING: camera subj001_cam1 did not open at index 0 (attempt 3 of 3)" in out
+    assert "WARNING: camera subj001_cam1 left out of the calibration after 3 attempt(s)" in out
     assert Calibration.model_validate_json(calibration.model_dump_json()) == calibration  # what main() writes loads back
+
+
+def test_a_camera_that_delivers_nothing_in_one_session_is_tried_again_and_measured_in_the_next(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    config, _ = make_config(tmp_path)
+    captures: list[OpenableFakeCapture] = []
+
+    def fake_capture(_index: int) -> OpenableFakeCapture:
+        # the first session opens and delivers nothing (the start-up fault of GitHub #47); the next delivers
+        captures.append(OpenableFakeCapture(fps=50, width=64, height=48, frames=0 if not captures else None))
+        return captures[-1]
+
+    monkeypatch.setattr("ratrixcam_calibrate.cv2.VideoCapture", fake_capture)
+    entry = calibrate.calibrate_camera(config, 0, discard=0.1, measure=0.3, retry_pause=0, first_frame_wait=0.2, give_up_after=0.3)
+    assert entry is not None and entry.frames >= 10 and len(captures) == 2 and all(c.released for c in captures)
+    out = capsys.readouterr().out
+    assert "WARNING: camera subj001_cam1 delivered no frame while settling (no first frame in 0 s, or none for 0 s after that) (attempt 1 of 3)" in out
+    assert "trying again in 0 s" in out and "left out" not in out
+
+
+def test_a_camera_that_stops_delivering_is_abandoned_without_waiting_out_the_measurement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    config, _ = make_config(tmp_path)
+    # a dozen frames, then silence: the 5-s measurement must not run to its end
+    monkeypatch.setattr("ratrixcam_calibrate.cv2.VideoCapture", lambda index: OpenableFakeCapture(fps=50, width=64, height=48, frames=12))
+    started = time.monotonic()
+    entry = calibrate.calibrate_camera(config, 0, discard=0.1, measure=5.0, attempts=1, retry_pause=0, first_frame_wait=0.2, give_up_after=0.3)
+    assert entry is None and time.monotonic() - started < 2.5
+    out = capsys.readouterr().out
+    assert "WARNING: camera subj001_cam1 stopped delivering during the measurement (no first frame in 0 s, or none for 0 s after that) (attempt 1 of 1)" in out
+    assert "left out of the calibration after 1 attempt(s)" in out
 
 
 def test_the_program_stops_before_opening_any_camera_unless_the_count_matches_the_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
@@ -108,6 +140,7 @@ def test_the_program_stops_before_opening_any_camera_unless_the_count_matches_th
     opened: list[int] = []
     monkeypatch.setattr("ratrixcam_calibrate.cv2.VideoCapture", lambda index: opened.append(index) or OpenableFakeCapture(opened=False, fps=50, width=64, height=48))
     monkeypatch.setattr("sys.argv", ["ratrixcam_calibrate.py", "-c", str(config_path), "--discard", "0.1", "--measure", "0.1"])
+    monkeypatch.setattr("ratrixcam_calibrate.RETRY_PAUSE", 0)
     monkeypatch.setattr("ratrixcam_calibrate.count_video_devices", lambda _non_usb: 2)
     assert calibrate.main() == 1
     assert "ERROR: 2 camera(s) counted, 1 configured" in capsys.readouterr().out
@@ -118,7 +151,7 @@ def test_the_program_stops_before_opening_any_camera_unless_the_count_matches_th
     monkeypatch.setattr("ratrixcam_calibrate.count_video_devices", lambda _non_usb: 1)
     assert calibrate.main() == 0
     out = capsys.readouterr().out
-    assert opened == [0] and "A minute should have passed since the camera program was stopped" in out
+    assert opened == [0, 0, 0] and "A minute should have passed since the camera program was stopped" in out  # three attempts at the camera that does not open
     assert Path(calibration_path(str(config_path))).exists()
 
 
