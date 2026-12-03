@@ -263,3 +263,10 @@ B and C differ only by name string. B has an extra H.264 stream and no 800x600. 
   levels. The A/B pile-up at 244 is covered only synthetically (no A/B pictures exist).
 - Offline test: `uvc/offline_tests/test_rig_check.py` (synthetic reports and histograms,
   fake cv2; 27 checks). Not yet run on hardware (lab rig on loan).
+- 2026-12-02: the user gave read-only access to /Volumes/data FOR THIS TEST ONLY (lab rig
+  soak recording, 2026-11-24 18:03 to 2026-11-25 18:03; per-minute MP4s, view1-8 = ports
+  1-8; the run's fps calibration fingerprints the kinds: A 29.586, B 30.536, C 29.353 fps).
+  Do not read that drive again without new permission. Sampled one frame/hour/view
+  (overlay rows excluded): recorded ceilings A ~242, B ~237-239, C ~252-253; small clipped
+  areas borderline in compressed video; two false mid-range floors -> pile-ups now limited
+  to within 32 levels of the range end (EDGE). General write-up: `uvc/RIG_CHECK.md`.

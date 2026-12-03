@@ -66,6 +66,8 @@ GAP = 3           # levels between the pile-up and the comparison window
 WINDOW = 9        # levels in the comparison window
 RATIO = 3.0       # the pile-up's share per level must be at least this many times the window's
 MIN_SHARE = 1e-3  # and its total share at least this
+EDGE = 32         # a pile-up must lie within this many levels of its end (0 or 255); a camera's
+                  # output range ends there, also with a reduced range (e.g. 16-235)
 
 
 # ---------------------------------------------------------------- 1. inventory
@@ -177,7 +179,8 @@ def pile_up(hist, side="top"):
     - the pile-up is the peak +- PEAK_HALF levels; compare its share per level with the mean
       share per level of a WINDOW of levels further in, GAP levels away;
     - report a pile-up if that ratio is at least RATIO and the peak band holds at least
-      MIN_SHARE; the peak must lie in that end's half of the levels (128-255 for the top).
+      MIN_SHARE; the peak must lie within EDGE levels of that end (224-255 for the top,
+      0-31 for the bottom), so a uniform dark or bright patch mid-range is not taken for one.
     Returns {"found", "level" (the peak), "edge" (the band's inner edge), "share" (all
     pixels at or beyond the edge), "ratio"}. "found": False means no pile-up of this
     shape, not that the camera cannot clip: a picture that never reaches the camera's
@@ -191,7 +194,7 @@ def pile_up(hist, side="top"):
         return {"found": False, "level": None, "share": 0.0, "ratio": None}
     lo_region = max(0, hi - REGION + 1)
     peak = max(range(lo_region, hi + 1), key=lambda i: h[i])
-    if peak < 128:  # a pile-up belongs to its own half of the levels
+    if peak < 256 - EDGE:  # a pile-up lies near its end of the levels, where a camera's range ends
         return {"found": False, "level": None, "share": 0.0, "ratio": None}
     band = range(max(0, peak - PEAK_HALF), min(255, peak + PEAK_HALF) + 1)
     in_band = sum(h[i] for i in band)
