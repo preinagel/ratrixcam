@@ -43,6 +43,17 @@ Sub-commands:
               read-only, logging every gap of --stall s without a frame and whether frames
               return; per-camera summary at the end (soakone is its per-camera child)
     restore   safety net: exposure, gain and AE mode to each camera's own defaults
+    usbload   read-only, no control written: each target camera alone, at 320x240 (a tag
+              mode that identifies the camera by its changed commit), 640x480 and 800x600
+              at 30 fps; per mode the camera's committed max payload and macOS's selected
+              alternate setting (IORegistry), so the bytes reserved per microframe; per-hub
+              sums for kinds A and C at 800x600 and B at 640x480. Writes the index map to
+              uvc/logs/usbload-<date-time>.json
+    load      read-only load for a joint test: every target camera except --leave (a USB
+              location), each in its own process (soakone), A and C at 800x600, B at
+              640x480, for --minutes, frame counts every --report s; index map from the
+              newest usbload JSON, checked against macOS's camera list; waits for Enter
+              (the cue); never opens or sends a request to the --leave camera
 
 Every sub-command that writes restores each target to its defaults in a finally block
 (manual first, then exposure and gain defaults, then AE mode auto) and reads them back.
@@ -387,30 +398,98 @@ def vs_formats(dev):
     return None, {}
 
 
-def vs_commit(dev):
-    """GET_CUR of VS_COMMIT_CONTROL: the format, frame size and interval the camera was told
-    to stream. Read-only, like the GETs on the controls. UVC 1.0 commit block is 26 bytes."""
+def commit_fields(dev):
+    """GET_CUR of VS_COMMIT_CONTROL as a dict: the format, frame size and interval the camera
+    was told to stream, its max frame size and max payload per transfer (dwMaxPayloadTransferSize,
+    the bytes per (micro)frame the camera asks the host to reserve). Read-only, like the GETs
+    on the controls; the camera keeps its last commit after the stream stops. {"error": ...}
+    on failure. UVC 1.0 commit block is 26 bytes."""
     import usb.core
     ifnum, formats = vs_formats(dev)
     if ifnum is None:
-        return "no VideoStreaming interface"
+        return {"error": "no VideoStreaming interface"}
     ctx = dev._ctx
     try:
         ctx.managed_open()
         buf = array.array("B", bytes(26))
         n = ctx.backend.ctrl_transfer(ctx.handle, 0xA1, GET_CUR, VS_COMMIT_CONTROL << 8, ifnum, buf, 1000)
     except usb.core.USBError as e:
-        return f"ERR USBError errno={e.errno}: {e}"
+        return {"error": f"USBError errno={e.errno}: {e}"}
     raw = bytes(buf[:n])
+    if n < 8:
+        return {"error": f"short commit block ({n} bytes): {raw.hex()}"}
     fmt_i, frame_i = raw[2], raw[3]
     interval = int.from_bytes(raw[4:8], "little")
     kind, frames = formats.get(fmt_i, ("unknown format", {}))
     w, h = frames.get(frame_i, (0, 0))
-    rate = f"{1e7 / interval:.1f} fps" if interval else "interval 0"
-    max_frame = int.from_bytes(raw[18:22], "little") if n >= 22 else 0
-    payload = int.from_bytes(raw[22:26], "little") if n >= 26 else 0
-    return (f"format {fmt_i} = {kind}, frame {frame_i} = {w}x{h}, {rate}; "
-            f"max frame {max_frame} B, max payload {payload} B")
+    return {"format": fmt_i, "format_type": kind, "frame": frame_i, "width": w, "height": h,
+            "interval": interval, "fps": round(1e7 / interval, 2) if interval else None,
+            "max_frame": int.from_bytes(raw[18:22], "little") if n >= 22 else None,
+            "max_payload": int.from_bytes(raw[22:26], "little") if n >= 26 else None,
+            "raw": raw.hex()}
+
+
+def fmt_commit(c):
+    if "error" in c:
+        return f"ERR {c['error']}"
+    rate = f"{c['fps']:.1f} fps" if c["fps"] else "interval 0"
+    return (f"format {c['format']} = {c['format_type']}, frame {c['frame']} = {c['width']}x{c['height']}, {rate}; "
+            f"max frame {c['max_frame']} B, max payload {c['max_payload']} B")
+
+
+def vs_commit(dev):
+    """The commit as one line of text (see commit_fields)."""
+    return fmt_commit(commit_fields(dev))
+
+
+def packet_bytes(w_max_packet_size):
+    """Bytes per microframe an isochronous high-speed endpoint reserves: bits 0-10 are the
+    packet size, bits 11-12 the number of extra transactions per microframe (USB 2.0 9.6.6)."""
+    return (w_max_packet_size & 0x7FF) * (1 + ((w_max_packet_size >> 11) & 3))
+
+
+def vs_alt_table(dev):
+    """{alternate setting: (wMaxPacketSize, bytes per microframe)} of the isochronous
+    endpoints on the first VideoStreaming interface, from the cached descriptors."""
+    ifnum, _ = vs_formats(dev)
+    out = {}
+    for intf in dev[0]:
+        if intf.bInterfaceNumber == ifnum and intf.bAlternateSetting > 0:
+            for e in intf:
+                if e.bmAttributes & 3 == 1:
+                    out[intf.bAlternateSetting] = (e.wMaxPacketSize, packet_bytes(e.wMaxPacketSize))
+    return out
+
+
+def ioreg_alt_settings(text=None):
+    """{(location id, interface number): bAlternateSetting} of every USB VideoStreaming
+    interface (class 14, subclass 2), from the IORegistry: the alternate setting macOS has
+    selected right now (0 = not streaming). A registry read; no device is opened."""
+    if text is None:
+        try:
+            text = subprocess.run(["ioreg", "-r", "-c", "IOUSBHostInterface", "-l", "-w0"],
+                                  capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            return {}
+    import re
+    out, cur = {}, None
+
+    def close(c):
+        if c and c.get("bInterfaceClass") == 14 and c.get("bInterfaceSubClass") == 2 \
+                and None not in (c.get("locationID"), c.get("bInterfaceNumber"), c.get("bAlternateSetting")):
+            out[(c["locationID"], c["bInterfaceNumber"])] = c["bAlternateSetting"]
+
+    for line in text.splitlines():
+        if "+-o " in line:
+            close(cur)
+            cur = {} if "<class IOUSBHostInterface," in line else None
+            continue
+        if cur is not None:
+            m = re.search(r'"(bAlternateSetting|locationID|bInterfaceClass|bInterfaceSubClass|bInterfaceNumber)" = (\d+)', line)
+            if m:
+                cur.setdefault(m.group(1), int(m.group(2)))
+    close(cur)
+    return out
 
 
 def print_measured_size(reader, devs=()):
@@ -1684,7 +1763,7 @@ def cmd_soakone(args):
     --stall s between good frames, keep reading through a stall to see if frames return,
     and end with one SOAK_SUMMARY line. Stops early if a recording starts."""
     cv2 = import_cv2()
-    ns = argparse.Namespace(index=args.index, config=args.config, width=None, height=None, fps=None)
+    ns = argparse.Namespace(index=args.index, config=args.config, width=args.width, height=args.height, fps=args.fps)
     cap = open_capture(cv2, ns)
     tag = args.label
     if not cap.isOpened():
@@ -1692,11 +1771,11 @@ def cmd_soakone(args):
         return
     t_start = time.monotonic()
     t_end = t_start + args.minutes * 60
-    last_good = t_start
+    last_good = None     # first frame starts the gap clock (opening takes time)
     stalls = []          # [start offset s, duration s, recovered]
     in_stall = None      # start offset of an ongoing stall
-    frames = failed = 0
-    win = {"frames": 0, "failed": 0, "sum": 0.0, "max_gap": 0.0}
+    frames = failed = gaps = 0
+    win = {"frames": 0, "failed": 0, "sum": 0.0, "max_gap": 0.0, "gaps": 0}
     next_report = t_start + args.report
     stop_reason = "time"
     try:
@@ -1707,8 +1786,12 @@ def cmd_soakone(args):
             ok, frame = cap.read()
             t = time.monotonic()
             if ok:
-                gap = t - last_good
-                win["max_gap"] = max(win["max_gap"], gap)
+                if last_good is not None:
+                    gap = t - last_good
+                    win["max_gap"] = max(win["max_gap"], gap)
+                    if gap * 1000 > GAP_MS:
+                        gaps += 1
+                        win["gaps"] += 1
                 if in_stall is not None:
                     stalls[-1][1], stalls[-1][2] = round(t - t_start - in_stall, 2), True
                     print(f"  [{now()}] {tag} STALL ENDED after {stalls[-1][1]:.1f} s: frames resumed", flush=True)
@@ -1716,23 +1799,26 @@ def cmd_soakone(args):
                 last_good = t
                 frames += 1
                 win["frames"] += 1
-                win["sum"] += float(frame.mean())
+                if args.brightness:
+                    win["sum"] += float(frame.mean())
             else:
                 failed += 1
                 win["failed"] += 1
-            if in_stall is None and t - last_good >= args.stall:
-                in_stall = round(last_good - t_start, 2)
+            ref = last_good if last_good is not None else t_start
+            if in_stall is None and t - ref >= args.stall:
+                in_stall = round(ref - t_start, 2)
                 stalls.append([in_stall, None, False])
                 print(f"  [{now()}] {tag} STALL: no frame for {args.stall:g} s "
                       f"(last good frame at +{in_stall:.1f} s)", flush=True)
             if t >= next_report:
                 span = args.report
-                mean = win["sum"] / win["frames"] if win["frames"] else float("nan")
+                mean = win["sum"] / win["frames"] if win["frames"] and args.brightness else float("nan")
                 print(f"  [{now()}] {tag} +{(t - t_start) / 60:4.1f} min: frames={win['frames']} "
                       f"fps={win['frames'] / span:4.1f} failed_reads={win['failed']} "
-                      f"mean_brightness={mean:5.1f} longest_gap={win['max_gap']:.2f} s"
+                      f"gaps>{GAP_MS}ms={win['gaps']} longest_gap={win['max_gap']:.3f} s"
+                      + (f" mean_brightness={mean:5.1f}" if args.brightness else "")
                       + (" (IN STALL)" if in_stall is not None else ""), flush=True)
-                win = {"frames": 0, "failed": 0, "sum": 0.0, "max_gap": 0.0}
+                win = {"frames": 0, "failed": 0, "sum": 0.0, "max_gap": 0.0, "gaps": 0}
                 next_report += args.report
                 if os.path.exists(RECORDING_FLAG):
                     stop_reason = "recording started"
@@ -1746,7 +1832,7 @@ def cmd_soakone(args):
         stalls[-1][1] = round(time.monotonic() - t_start - in_stall, 2)
     dur = time.monotonic() - t_start
     summary = {"label": tag, "opened": True, "seconds": round(dur, 1), "frames": frames,
-               "expected_at_30fps": int(dur * 30), "failed_reads": failed, "stalls": stalls,
+               "expected_at_30fps": int(dur * 30), "failed_reads": failed, "gaps": gaps, "stalls": stalls,
                "stall_seconds": round(sum(s[1] or 0 for s in stalls), 2), "stop": stop_reason}
     print(f"SOAK_SUMMARY {json.dumps(summary)}", flush=True)
 
@@ -1776,7 +1862,7 @@ def cmd_soak(args):
         label = f"kind {kind} port {port} index {index}"
         cmd = [sys.executable, os.path.abspath(__file__), "soakone", "--index", str(index),
                "--config", args.config, "--minutes", str(args.minutes), "--report", str(args.report),
-               "--stall", str(args.stall), "--label", label]
+               "--stall", str(args.stall), "--label", label, "--brightness"]
         children.append((label, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
     summaries = {}
 
@@ -1813,6 +1899,324 @@ def cmd_soak(args):
             print(f"  {label}: {s['seconds']:.0f} s, frames {s['frames']} of ~{s['expected_at_30fps']} at 30 fps, "
                   f"failed reads {s['failed_reads']}, stalls {len(s['stalls'])} ({s['stall_seconds']:.1f} s): {stall_txt}; "
                   f"stopped by {s['stop']}")
+
+
+# ---------------------------------------------------------------- USB bandwidth (usbload, load)
+
+USB2_MICROFRAME = 7500          # bytes per 125 us microframe at 480 Mb/s
+USB2_PERIODIC = 6000            # 80 % of it: the most USB 2.0 lets periodic (isochronous) transfers take
+GAP_MS = 50                     # a gap between good frames longer than this (1.5 frame intervals at 30 fps) is counted
+USBLOAD_MODES = [("tag", 320, 240), ("640x480", 640, 480), ("800x600", 800, 600)]
+
+
+def hub_of(dev):
+    """The hub a camera hangs on: its location with its own (last) port cleared."""
+    ports = dev.port_numbers or ()
+    return location_id(dev) & ~(0xF << (20 - 4 * (len(ports) - 1))) if ports else None
+
+
+def expected_indices(locs):
+    """{location: expected cv2 index} for the cameras at `locs`, from macOS's camera list
+    (sort order of the Unique IDs, see rig_check.py); no camera opened, no request sent."""
+    import rig_check
+    cams = rig_check.inventory(rig_check.system_report("SPUSBDataType"), rig_check.system_report("SPCameraDataType"))
+    return {c["location"]: c["expected_index"] for c in cams if c["location"] in set(locs)}, cams
+
+
+def all_targets(be):
+    return sorted((d for k in sorted(KINDS) for d in find_kind(be, k)), key=location_id)
+
+
+def open_mode(cv2, index, width, height, fps):
+    """As the recorder opens (ratrixcam_server.py:487-492): default backend, then w, h, fps."""
+    cap = cv2.VideoCapture(index)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    cap.set(cv2.CAP_PROP_FPS, fps)
+    return cap
+
+
+def cmd_usbload(args):
+    """Read-only (cv2 streams and GET requests only; no control is written, nothing to
+    restore). For every target camera, one at a time with nothing else streaming: open its
+    expected cv2 index at a tag mode (320x240), then 640x480, then 800x600, all at 30 fps; in
+    each, stream --seconds, then read the commit of every target camera and macOS's selected
+    alternate setting of every camera (IORegistry), then close. The camera behind the index is
+    the one whose commit changed (no marker write needed). Ends with the per-camera table and
+    the per-hub sums for the layout --layout-800 kinds at 800x600, the rest at 640x480."""
+    guard()
+    be = usb_backend()
+    cv2 = import_cv2()
+    targets = all_targets(be)
+    if not targets:
+        sys.exit("no target camera (kinds A, B, C) found")
+    by_loc = {location_id(d): d for d in targets}
+    expect, cams = expected_indices(by_loc)
+    print(f"[{now()}] USBLOAD: {len(targets)} target cameras; modes {', '.join(m[0] for m in USBLOAD_MODES)} at 30 fps; "
+          f"{args.seconds:g} s streamed per mode; no control written")
+    for c in cams:
+        loc = c["location"]
+        tag = f"kind {KIND_OF[loc]} at 0x{loc:08x} (lab-rig port {rig_port(by_loc[loc])})" if loc in by_loc else "not a target: never opened"
+        print(f"  macOS camera {c['name']!r} unique id {c['unique_id']}: expected index {c['expected_index']}; {tag}")
+    alts_desc = {loc: vs_alt_table(d) for loc, d in by_loc.items()}
+    for loc in sorted(alts_desc):
+        print(f"  alt settings 0x{loc:08x} kind {KIND_OF[loc]}: "
+              + ", ".join(f"alt {a}: wMaxPacketSize {w:#06x} = {b} B/microframe" for a, (w, b) in sorted(alts_desc[loc].items())))
+    idle = {k: v for k, v in ioreg_alt_settings().items() if v}
+    if idle:
+        sys.exit(f"[{now()}] stopped: camera interfaces already streaming (location, interface: alt) "
+                 f"{ {f'0x{k[0]:08x}:{k[1]}': v for k, v in idle.items()} }; nothing else may stream")
+    print(f"[{now()}] check: no camera interface streaming (every VideoStreaming alt setting is 0)")
+    rows = []   # per camera and mode
+    mapping = {}
+    for loc in sorted(expect, key=expect.get):
+        index = expect[loc]
+        print(f"\n[{now()}] index {index} (expected kind {KIND_OF[loc]} at 0x{loc:08x}, lab-rig port {rig_port(by_loc[loc])})")
+        before = {l: commit_fields(d) for l, d in by_loc.items()}
+        steps = []
+        for name, w, h in USBLOAD_MODES:
+            cap = open_mode(cv2, index, w, h, 30)
+            if not cap.isOpened():
+                print(f"  {name}: index {index} did not open")
+                steps.append(None)
+                continue
+            n = bad = 0
+            shape = None
+            t0 = time.monotonic()
+            first = last = None
+            while time.monotonic() - t0 < args.seconds:
+                ok, frame = cap.read()
+                if ok:
+                    n += 1
+                    last = time.monotonic()
+                    first = first or last
+                    shape = frame.shape[:2]
+                else:
+                    bad += 1
+            fps = (n - 1) / (last - first) if n > 1 and last > first else 0.0
+            commits = {l: commit_fields(d) for l, d in by_loc.items()}
+            alts = ioreg_alt_settings()
+            reported = f"{cap.get(cv2.CAP_PROP_FRAME_WIDTH):.0f}x{cap.get(cv2.CAP_PROP_FRAME_HEIGHT):.0f}"
+            cap.release()
+            streaming = {k: v for k, v in alts.items() if v}
+            print(f"  {name}: requested {w}x{h} @ 30; cv2 reports {reported}; frames {n}, failed reads {bad}, measured "
+                  f"{f'{shape[1]}x{shape[0]}' if shape else '-'} at {fps:.1f} fps")
+            print(f"    streaming interfaces (IORegistry, location:interface = alt): "
+                  + (", ".join(f"0x{k[0]:08x}:{k[1]} = alt {v}" for k, v in sorted(streaming.items())) or "none"))
+            steps.append({"mode": name, "requested": [w, h], "frames": n, "failed": bad, "fps": round(fps, 2),
+                          "measured": [shape[1], shape[0]] if shape else None, "commits": commits, "alts": alts})
+            time.sleep(args.gap)
+        # identification: the targets whose commit changed at any step
+        seq = [before] + [s["commits"] for s in steps if s]
+        key = lambda c: None if "error" in c else (c["format"], c["frame"], c["interval"], c["max_payload"])
+        changed = sorted({l for l in by_loc for a, b in zip(seq, seq[1:]) if key(a[l]) != key(b[l])})
+        streamed = sorted({k[0] for s in steps if s for k, v in s["alts"].items() if v})
+        if changed == [loc]:
+            verdict = "commit changed on this camera only"
+        elif not changed:
+            verdict = "NO commit changed: not identified by commit"
+        else:
+            verdict = "commit changed on " + ", ".join(f"0x{l:08x}" for l in changed) + " (MISMATCH)"
+        alt_ok = streamed == [loc]
+        print(f"  identification: {verdict}; IORegistry shows streaming on "
+              + (", ".join(f"0x{l:08x}" for l in streamed) or "none") + (" (this camera only)" if alt_ok else " (MISMATCH)"))
+        ident = loc if (changed == [loc] or (not changed and alt_ok)) and alt_ok else None
+        print(f"  => index {index} is " + (f"kind {KIND_OF[loc]} at 0x{loc:08x} (lab-rig port {rig_port(by_loc[loc])})"
+                                          if ident else "NOT IDENTIFIED (excluded from the table)"))
+        if ident is None:
+            continue
+        mapping[index] = {"location": loc, "kind": KIND_OF[loc], "port": rig_port(by_loc[loc]),
+                          "hub": hub_of(by_loc[loc]), "unique_id": next(c["unique_id"] for c in cams if c["location"] == loc)}
+        vs_if, _ = vs_formats(by_loc[loc])
+        for s in steps:
+            if not s or s["mode"] == "tag":
+                continue
+            c = s["commits"][loc]
+            alt = s["alts"].get((loc, vs_if))
+            per_uf = alts_desc[loc].get(alt, (None, None))[1] if alt else None
+            fit = min((a for a, (_w, b) in alts_desc[loc].items() if c.get("max_payload") and b >= c["max_payload"]),
+                      default=None)
+            rows.append({"index": index, "location": loc, "kind": KIND_OF[loc], "port": rig_port(by_loc[loc]),
+                         "hub": hub_of(by_loc[loc]), "mode": s["mode"], "commit": c, "alt": alt,
+                         "bytes_per_microframe": per_uf, "smallest_fitting_alt": fit,
+                         "fps": s["fps"], "frames": s["frames"], "failed": s["failed"], "measured": s["measured"]})
+            print(f"    {s['mode']}: commit {fmt_commit(c)}; macOS alt {alt} = "
+                  f"{per_uf if per_uf is not None else '?'} B/microframe; smallest alt fitting the payload: {fit}")
+    # tables
+    print(f"\n[{now()}] USBLOAD RESULTS (per camera and mode; one camera streaming at a time)")
+    print(f"  {'index':>5} {'port':>4} {'kind':>4} {'location':>10} {'mode':>8} {'committed':>10} {'max frame B':>11} "
+          f"{'payload B':>9} {'alt':>3} {'B/uframe':>8} {'MB/s':>6} {'fps':>5}")
+    for r in rows:
+        c = r["commit"]
+        size = f"{c.get('width')}x{c.get('height')}" if "error" not in c else "ERR"
+        bpu = r["bytes_per_microframe"]
+        print(f"  {r['index']:>5} {r['port']:>4} {r['kind']:>4} 0x{r['location']:08x} {r['mode']:>8} {size:>10} "
+              f"{c.get('max_frame', '-')!s:>11} {c.get('max_payload', '-')!s:>9} {r['alt']!s:>3} {bpu if bpu is not None else '?':>8} "
+              f"{bpu * 8000 / 1e6 if bpu else float('nan'):>6.1f} {r['fps']:>5.1f}")
+    print(f"\n  Per hub, layout: kinds {','.join(args.layout_800)} at 800x600, the others at 640x480 "
+          f"(USB 2.0: {USB2_MICROFRAME} B per microframe; periodic transfers may take at most 80 % = {USB2_PERIODIC} B)")
+    pick = {}
+    for r in rows:
+        want = "800x600" if r["kind"] in args.layout_800 else "640x480"
+        if r["mode"] == want:
+            pick[r["location"]] = r
+    for hub in sorted({r["hub"] for r in pick.values()}):
+        rs = [r for r in pick.values() if r["hub"] == hub]
+        known = [r for r in rs if r["bytes_per_microframe"] is not None]
+        reserved = sum(r["bytes_per_microframe"] for r in known)
+        payload = sum(r["commit"].get("max_payload") or 0 for r in rs)
+        print(f"  hub 0x{hub:08x}: " + " + ".join(f"port {r['port']} {r['kind']} {r['mode']} "
+                                                  f"{r['bytes_per_microframe'] if r['bytes_per_microframe'] is not None else '?'}" for r in rs))
+        print(f"    reserved by macOS's alt settings: {reserved} B/microframe = {reserved * 8000 / 1e6:.1f} MB/s = "
+              f"{reserved / USB2_PERIODIC * 100:.0f} % of the periodic limit, {reserved / USB2_MICROFRAME * 100:.0f} % of the link"
+              + ("" if len(known) == len(rs) else f" (alt unknown for {len(rs) - len(known)} camera(s))"))
+        print(f"    sum of committed max payloads: {payload} B/microframe = {payload / USB2_PERIODIC * 100:.0f} % of the periodic limit")
+    missing = sorted(set(expect) - {m["location"] for m in mapping.values()})
+    if missing:
+        print("  NOT IN THE TABLE (not identified): " + ", ".join(f"0x{l:08x}" for l in missing))
+    out = args.json or os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
+                                    time.strftime("usbload-%Y-%m-%d-%H%M%S.json"))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w") as fh:
+        json.dump({"when": now(), "mapping": {str(k): v for k, v in mapping.items()}, "rows": rows,
+                   "alt_tables": {f"0x{l:08x}": {str(a): list(v) for a, v in t.items()} for l, t in alts_desc.items()}},
+                  fh, indent=1, default=str)
+    print(f"\n[{now()}] map and results written to {out} (used by the load sub-command)")
+
+
+def latest_usbload():
+    logs = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    found = sorted(f for f in os.listdir(logs) if f.startswith("usbload-") and f.endswith(".json")) if os.path.isdir(logs) else []
+    return os.path.join(logs, found[-1]) if found else None
+
+
+def cmd_load(args):
+    """Read-only load for a joint test: stream every target camera except --leave, each in
+    its own new process (soakone), kinds --layout-800 at 800x600 and the rest at 640x480,
+    for --minutes, with per-window frame counts every --report s. The index of each camera
+    comes from the usbload map (checked against macOS's camera list now); the --leave camera
+    is never opened and never sent a request. Waits for Enter (the owner's cue) before it
+    starts. After --verify s it checks, from the IORegistry and the commits of its own
+    cameras, that exactly its cameras stream at the expected modes; if not, it stops them."""
+    guard()
+    be = usb_backend()
+    path = args.map or latest_usbload()
+    if not path or not os.path.exists(path):
+        sys.exit("no usbload map: run the usbload sub-command first (or give --map)")
+    with open(path) as fh:
+        mapping = {int(k): v for k, v in json.load(fh)["mapping"].items()}
+    # Devices by location from libusb's cached descriptors: no request reaches any camera
+    # (kinds come from the map, so no name string is read; the --leave camera gets nothing).
+    import usb.core
+    by_loc = {location_id(d): d for d in usb.core.find(find_all=True, idVendor=VID, backend=be)}
+    for m in mapping.values():
+        KIND_OF[m["location"]] = m["kind"]
+    expect, _cams = expected_indices([m["location"] for m in mapping.values()])
+    leave = int(args.leave, 16)
+    print(f"[{now()}] LOAD: map {path}")
+    problems = []
+    for index, m in sorted(mapping.items()):
+        if m["location"] not in by_loc:
+            problems.append(f"index {index}: 0x{m['location']:08x} is not connected now")
+        elif expect.get(m["location"]) != index:
+            problems.append(f"index {index}: 0x{m['location']:08x} is now expected at index {expect.get(m['location'])}")
+    if leave not in {m["location"] for m in mapping.values()}:
+        problems.append(f"--leave 0x{leave:08x} is not in the map")
+    elif KIND_OF[leave] not in args.layout_800:
+        problems.append(f"--leave 0x{leave:08x} is kind {KIND_OF[leave]}, not one of {'/'.join(args.layout_800)}")
+    if problems:
+        sys.exit("stopped, nothing opened:\n  " + "\n  ".join(problems))
+    leave_index = expect[leave]
+    plan = []
+    for index, m in sorted(mapping.items()):
+        if m["location"] == leave:
+            continue
+        w, h = (800, 600) if m["kind"] in args.layout_800 else (640, 480)
+        plan.append((index, m, w, h))
+    print(f"  NEVER OPENED, never sent a request (left to the developer's probe): index {leave_index}, "
+          f"kind {KIND_OF[leave]} at 0x{leave:08x} (lab-rig port {rig_port(by_loc[leave])})")
+    for index, m, w, h in plan:
+        print(f"  load: index {index} kind {m['kind']} at 0x{m['location']:08x} (lab-rig port {m['port']}) at {w}x{h} @ 30")
+    print(f"  {args.minutes:g} min, a report line per camera every {args.report:g} s")
+    if not args.no_cue:
+        print(f"\n[{now()}] READY. Press Enter when the owner gives the cue (Ctrl-C to cancel; nothing is open yet).", flush=True)
+        try:
+            input()
+        except (KeyboardInterrupt, EOFError):
+            sys.exit(f"[{now()}] cancelled before any camera was opened")
+    alts = ioreg_alt_settings()
+    dev_streaming = any(v for k, v in alts.items() if k[0] == leave)
+    print(f"[{now()}] CUE. Developer's camera 0x{leave:08x} "
+          + ("is streaming (IORegistry alt > 0)" if dev_streaming else "is NOT streaming yet (IORegistry alt 0)"))
+    others = sorted({k[0] for k, v in alts.items() if v and k[0] != leave})
+    if others:
+        sys.exit(f"stopped, nothing opened: other cameras already streaming: {', '.join(f'0x{l:08x}' for l in others)}")
+    children = []
+    for index, m, w, h in plan:
+        label = f"index {index} kind {m['kind']} port {m['port']} {w}x{h}"
+        cmd = [sys.executable, os.path.abspath(__file__), "soakone", "--index", str(index), "--width", str(w),
+               "--height", str(h), "--fps", "30", "--minutes", str(args.minutes), "--report", str(args.report),
+               "--stall", str(args.stall), "--label", label]
+        children.append((label, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
+    print(f"[{now()}] started {len(children)} reader processes")
+    summaries = {}
+
+    def relay(label, proc):
+        for line in proc.stdout:
+            if line.startswith("SOAK_SUMMARY "):
+                summaries[label] = json.loads(line[len("SOAK_SUMMARY "):])
+            elif "FORMAT" in line or "STALL" in line or " min:" in line or "STOPPING" in line:
+                print(line.rstrip(), flush=True)
+
+    threads = [threading.Thread(target=relay, args=c, daemon=True) for c in children]
+    for t in threads:
+        t.start()
+
+    def stop_all(why):
+        print(f"[{now()}] {why}; stopping the reader processes", flush=True)
+        for _, proc in children:
+            if proc.poll() is None:
+                proc.send_signal(2)
+
+    try:
+        time.sleep(args.verify)
+        alts = ioreg_alt_settings()
+        on = sorted({k[0] for k, v in alts.items() if v and k[0] != leave})
+        mine = sorted(m["location"] for _i, m, _w, _h in plan)
+        bad = []
+        if on != mine:
+            bad.append("streaming (IORegistry): " + ", ".join(f"0x{l:08x}" for l in on)
+                       + "; expected: " + ", ".join(f"0x{l:08x}" for l in mine))
+        for index, m, w, h in plan:
+            c = commit_fields(by_loc[m["location"]])
+            ok = "error" not in c and (c["width"], c["height"]) == (w, h)
+            print(f"  check index {index} 0x{m['location']:08x}: commit {fmt_commit(c)} {'OK' if ok else 'MISMATCH'}")
+            if not ok:
+                bad.append(f"0x{m['location']:08x} commit is not {w}x{h}")
+        if bad:
+            stop_all("CHECK FAILED: " + "; ".join(bad))
+        else:
+            print(f"[{now()}] check OK: exactly the {len(mine)} load cameras stream, each at its mode; "
+                  f"0x{leave:08x} untouched", flush=True)
+        for _, proc in children:
+            proc.wait()
+    except KeyboardInterrupt:
+        stop_all("interrupted")
+        for _, proc in children:
+            proc.wait()
+    for t in threads:
+        t.join(timeout=5)
+    print(f"\n[{now()}] LOAD SUMMARY (per camera; never pooled)")
+    for label, _ in children:
+        s = summaries.get(label)
+        if not s:
+            print(f"  {label}: no summary (child failed)")
+        elif not s["opened"]:
+            print(f"  {label}: did not open")
+        else:
+            print(f"  {label}: {s['seconds']:.0f} s, frames {s['frames']} ({s['frames'] / s['seconds']:.2f} fps), "
+                  f"failed reads {s['failed_reads']}, gaps over {GAP_MS} ms {s.get('gaps', '?')}, "
+                  f"stalls {len(s['stalls'])} ({s['stall_seconds']:.1f} s); stopped by {s['stop']}")
 
 
 def restore_priority(dev, lay, value):
@@ -1902,7 +2306,27 @@ def main():
     so.add_argument("--stall", type=float, default=1.0)
     so.add_argument("--label", default="")
     so.add_argument("--config", default=RECORDER_CONFIG)
+    so.add_argument("--width", type=int, help="override the config's format")
+    so.add_argument("--height", type=int)
+    so.add_argument("--fps", type=int)
+    so.add_argument("--brightness", action="store_true", help="also report mean brightness per window")
     so.set_defaults(fn=cmd_soakone)
+    ul = sub.add_parser("usbload", help="read-only: committed USB payload and macOS alt setting per camera and mode")
+    ul.add_argument("--seconds", type=float, default=3.0, help="seconds streamed per mode before reading")
+    ul.add_argument("--gap", type=float, default=1.0, help="seconds between closing one mode and opening the next")
+    ul.add_argument("--layout-800", nargs="+", default=["A", "C"], help="kinds at 800x600 in the hub sums (default A C)")
+    ul.add_argument("--json", help="output file (default uvc/logs/usbload-<date-time>.json)")
+    ul.set_defaults(fn=cmd_usbload)
+    ld = sub.add_parser("load", help="read-only load for a joint test: every target camera but --leave, own processes")
+    ld.add_argument("--leave", required=True, help="USB location (hex) of the camera left to the developer's probe")
+    ld.add_argument("--map", help="usbload JSON with the index map (default: the newest in uvc/logs)")
+    ld.add_argument("--minutes", type=float, default=10.0)
+    ld.add_argument("--report", type=float, default=10.0, help="seconds per frame-count window")
+    ld.add_argument("--stall", type=float, default=1.0)
+    ld.add_argument("--verify", type=float, default=5.0, help="seconds after start to check which cameras stream")
+    ld.add_argument("--layout-800", nargs="+", default=["A", "C"], help="kinds streamed at 800x600 (default A C)")
+    ld.add_argument("--no-cue", action="store_true", help="start at once instead of waiting for Enter")
+    ld.set_defaults(fn=cmd_load)
     rs = sub.add_parser("restore")
     rs.add_argument("--kind", choices=sorted(KINDS) + ["all"], default="A")
     rs.add_argument("--port", type=int, help="only the camera on this rig port")
