@@ -159,6 +159,8 @@ started = []
 
 
 class Proc:
+    wrong_size, never_ready = {}, set()
+
     def __init__(self, cmd, **_kw):
         a = dict(zip(cmd[3::2], cmd[4::2]))
         self.index, w, h = int(a["--index"]), int(a["--width"]), int(a["--height"])
@@ -175,7 +177,10 @@ class Proc:
                 "handover_ms": 33.1, "gap_histogram": dict(probe.handover_bins([0.0331] * 5, 0.0331)),
                 "longest_gap": 0.07, "expected_at_30fps": 18000, "failed_reads": 0, "stalls": [],
                 "stall_seconds": 0, "stop": "time"}
-        self.stdout = io.StringIO(f"  FORMAT x\nSOAK_SUMMARY {json.dumps(summ)}\n")
+        size = Proc.wrong_size.get(self.index, [w, h])
+        ready_line = "" if self.index in Proc.never_ready else \
+            f"SOAK_READY {json.dumps({'label': a['--label'], 'size': size, 'after_s': 1.5})}\n"
+        self.stdout = io.StringIO(f"  FORMAT x\n{ready_line}SOAK_SUMMARY {json.dumps(summ)}\n")
 
     def wait(self):
         self.cap.release()
@@ -197,7 +202,7 @@ INDEX[4].alt = 3   # the developer's probe streams its camera (index 4 = 0x01141
 REQUESTS.clear()
 largs = dict(map=out_json, leave=f"{LEAVE:08x}", minutes=10.0, report=10.0, stall=1.0, verify=5.0,
              layout_800=["A", "C"], no_cue=True, json=os.path.join(tmp, "load-leave.json"), window=600.0,
-             wire_rates=None, lights="on", daylight="yes")
+             wire_rates=None, lights="on", daylight="yes", ready_timeout=60.0)
 buf = io.StringIO()
 with redirect_stdout(buf):
     probe.cmd_load(types.SimpleNamespace(**largs))
@@ -229,6 +234,25 @@ check("load all: wire rate per kind passed (B 30.55)",
       all(v["wire_rate"] == {"A": 29.60, "B": 30.55, "C": 29.35}[v["kind"]] for v in res_all["cameras"].values()))
 check("load all: three tables printed", "1. Frame counts" in text and "2. Shortfall per 10 min window" in text
       and "3. GAPS between delivered frames (not losses)" in text)
+
+check("load all: first-frame wait reported", "all 8 readers have their first frame" in text)
+
+# A reader whose frames are not at its mode, or that never delivers, fails the check.
+for d in DEVS:
+    d.alt = 0
+Proc.wrong_size = {2: [1920, 1080]}
+buf = io.StringIO()
+with redirect_stdout(buf):
+    probe.cmd_load(types.SimpleNamespace(**dict(largs, leave=None, ready_timeout=1.0, json=os.path.join(tmp, "l2.json"))))
+check("load: frames at the wrong size fail the check", "CHECK FAILED" in buf.getvalue() and "frames are 1920x1080" in buf.getvalue())
+for d in DEVS:
+    d.alt = 0
+Proc.wrong_size, Proc.never_ready = {}, {5}
+buf = io.StringIO()
+with redirect_stdout(buf):
+    probe.cmd_load(types.SimpleNamespace(**dict(largs, leave=None, ready_timeout=1.0, json=os.path.join(tmp, "l3.json"))))
+check("load: a reader without a first frame fails the check", "CHECK FAILED" in buf.getvalue() and "no frame" in buf.getvalue())
+Proc.never_ready = set()
 
 # soakone on a simulated pacing: the camera makes frames at `rate`; the host hands over the
 # newest frame every 33.1 ms if there is a new one; `drop_every` camera frames lose one.

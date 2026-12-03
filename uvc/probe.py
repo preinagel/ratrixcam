@@ -1785,8 +1785,13 @@ def cmd_soakone(args):
     the histogram of all intervals in units of it (gaps, not losses)."""
     cv2 = import_cv2()
     ns = argparse.Namespace(index=args.index, config=args.config, width=args.width, height=args.height, fps=args.fps)
-    cap = open_capture(cv2, ns)
     tag = args.label
+    t_launch = time.monotonic()
+    try:
+        cap = open_capture(cv2, ns)
+    except KeyboardInterrupt:
+        print(f"SOAK_SUMMARY {json.dumps({'label': tag, 'opened': False, 'stop': 'interrupted while opening'})}", flush=True)
+        return
     if not cap.isOpened():
         print(f"SOAK_SUMMARY {json.dumps({'label': tag, 'opened': False})}", flush=True)
         return
@@ -1814,6 +1819,8 @@ def cmd_soakone(args):
             if ok:
                 if first is None:
                     first = t
+                    print(f"SOAK_READY {json.dumps({'label': tag, 'size': [frame.shape[1], frame.shape[0]], 'after_s': round(t - t_launch, 2)})}",
+                          flush=True)
                 else:
                     gap = t - last_good
                     win["max_gap"] = max(win["max_gap"], gap)
@@ -2239,14 +2246,18 @@ def cmd_load(args):
         children.append((label, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
     started_at = now()
     print(f"[{started_at}] started {len(children)} reader processes")
-    summaries = {}
+    summaries, ready = {}, {}
 
     def relay(label, proc):
         for line in proc.stdout:
             if line.startswith("SOAK_SUMMARY "):
                 summaries[label] = json.loads(line[len("SOAK_SUMMARY "):])
-            elif "FORMAT" in line or "STALL" in line or " min:" in line or "STOPPING" in line:
-                print(line.rstrip(), flush=True)
+            elif line.startswith("SOAK_READY "):
+                ready[label] = json.loads(line[len("SOAK_READY "):])
+                print(f"  [{now()}] {label}: first frame {ready[label]['size'][0]}x{ready[label]['size'][1]} "
+                      f"{ready[label]['after_s']:.1f} s after its process started", flush=True)
+            else:
+                print(f"  {label} | {line.rstrip()}" if not line.startswith("  [") else line.rstrip(), flush=True)
 
     threads = [threading.Thread(target=relay, args=c, daemon=True) for c in children]
     for t in threads:
@@ -2259,6 +2270,15 @@ def cmd_load(args):
                 proc.send_signal(2)
 
     try:
+        deadline = time.monotonic() + args.ready_timeout
+        while len(ready) < len(children) and time.monotonic() < deadline \
+                and all(proc.poll() is None for _, proc in children):
+            time.sleep(0.2)
+        waiting = [label for label, _ in children if label not in ready]
+        if waiting:
+            print(f"[{now()}] not streaming after {args.ready_timeout:g} s (or a reader ended): {', '.join(waiting)}", flush=True)
+        else:
+            print(f"[{now()}] all {len(children)} readers have their first frame; checking in {args.verify:g} s", flush=True)
         time.sleep(args.verify)
         alts = ioreg_alt_settings()
         on = sorted({k[0] for k, v in alts.items() if v and k[0] != leave})
@@ -2267,6 +2287,11 @@ def cmd_load(args):
         if on != mine:
             bad.append("streaming (IORegistry): " + ", ".join(f"0x{l:08x}" for l in on)
                        + "; expected: " + ", ".join(f"0x{l:08x}" for l in mine))
+        for label, _ in children:
+            if label in ready and tuple(ready[label]["size"]) != tuple(int(x) for x in label.split()[-1].split("x")):
+                bad.append(f"{label}: frames are {ready[label]['size'][0]}x{ready[label]['size'][1]}")
+            elif label not in ready:
+                bad.append(f"{label}: no frame")
         for index, m, w, h in plan:
             c = commit_fields(by_loc[m["location"]])
             ok = "error" not in c and (c["width"], c["height"]) == (w, h)
@@ -2330,7 +2355,7 @@ def cmd_load(args):
         json.dump({"started": started_at, "ended": ended_at, "room_lights": lights, "daylight": daylight,
                    "minutes": args.minutes, "window_s": args.window, "wire_rates": rates, "map_file": path,
                    "map": {str(i): m for i, m in sorted(mapping.items())},
-                   "leave": args.leave,
+                   "leave": args.leave, "first_frames": ready,
                    "cameras": {label: dict(summaries.get(label) or {}, index=info[label][0],
                                            location=f"0x{info[label][1]['location']:08x}", kind=info[label][1]["kind"])
                                for label, _ in children}}, fh, indent=1)
@@ -2444,7 +2469,10 @@ def main():
     ld.add_argument("--minutes", type=float, default=60.0)
     ld.add_argument("--report", type=float, default=10.0, help="seconds per frame-count window")
     ld.add_argument("--stall", type=float, default=1.0)
-    ld.add_argument("--verify", type=float, default=5.0, help="seconds after start to check which cameras stream")
+    ld.add_argument("--verify", type=float, default=3.0,
+                    help="seconds after every reader has its first frame before checking which cameras stream")
+    ld.add_argument("--ready-timeout", type=float, default=60.0,
+                    help="seconds to wait for every reader's first frame")
     ld.add_argument("--layout-800", nargs="+", default=["A", "C"], help="kinds streamed at 800x600 (default A C)")
     ld.add_argument("--no-cue", action="store_true", help="with --leave: start at once instead of waiting for Enter")
     ld.add_argument("--json", help="machine-readable output (default uvc/logs/load-<date-time>.json)")
