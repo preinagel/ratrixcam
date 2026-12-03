@@ -6,7 +6,7 @@ camera developer in `uvc/FRAME_DROPS.md`, and the tooling in `uvc/probe.py` and
 `uvc/frames_analysis.py`. The memory folder (`~/.claude/projects/.../memory`) is not writable
 in this session's permissions, so these notes are the persistent record.
 
-## CURRENT STATE (2026-11-25)
+## CURRENT STATE (2026-12-02)
 - **Commit identity check (user, 2026-12-02): before EVERY commit,** run
   `git config user.name` and `git config user.email` from the clone root and confirm the
   email is `80356291+preinagel@users.noreply.github.com`. If it is anything else, stop and
@@ -31,7 +31,21 @@ in this session's permissions, so these notes are the persistent record.
   https://github.com/preinagel/ratrixcam.git, branch `uvc-prototype`). Deployment rigs are
   offline (wifi only for git pull); files come back on a thumb drive; do not tell operators
   how to transfer files.
-- The user pushes; I never push. Pushed up to 4662b4b as of 2026-11-25.
+- The user pushes; I never push. Everything up to 2ffa4dd pushed (2026-12-02).
+- **Release 1.0 leaves exposure control out** (auto mode). Current deliverable: the
+  read-only rig check, `uvc/rig_check.py` + `uvc/RIG_CHECK.md`; the user copies those two
+  files to `dev`, and the dev coder adapts them (no changes needed on this branch for that).
+  Rule: generic camera facts for ANY camera; clipping from each camera's observed histogram
+  (pile-up rule), never a lookup table of tested models (also stated in
+  DIM_LIGHT_FINDINGS.md). My one-off check scripts are not to be committed; describing the
+  checks is enough.
+- Rig test commands for operators: `uvc/test_commands_for_rigs.txt` (inventory, rig check
+  empty / with animal / new camera model, optional dimsweep). Waiting for results:
+  rig_check on a deployment rig (empty and with animal), inventory of the other deployment
+  rigs (only one rig seen, all kind C), live A/B pile-up at 244-245 (needs the lab rig).
+- CI (`.github/workflows/tests.yml`) runs only on dev/main pushes and PRs, not on this
+  branch; the user said never mind about the offline_tests being collected by pytest.
+- `/Volumes/data` access was granted for one test only (2026-12-02) and is over.
 
 ## Frozen reports (user, 2026-11-20)
 - Branch `uvc-prototype` was pushed by the user (2026-11-20). The test results were exported
