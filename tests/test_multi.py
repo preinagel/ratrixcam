@@ -123,6 +123,7 @@ def supervise(monkeypatch: pytest.MonkeyPatch, tmp_path: object, count: int | No
     config, _ = make_config(tmp_path)  # pyright: ignore[reportArgumentType]  # a tmp_path
     FakeCameraProcess.launched = []
     monkeypatch.setattr(multi, "count_video_devices", lambda _non_usb: count)
+    monkeypatch.setattr(multi, "read_camera_inventory", lambda: [])  # the system's reports are not consulted here
     monkeypatch.setattr(multi, "Process", FakeCameraProcess)
     monkeypatch.setattr(time, "sleep", lambda _s: None)  # the supervisor's pause between launches; the same module
     stop = multiprocessing.Event()
@@ -133,7 +134,23 @@ def supervise(monkeypatch: pytest.MonkeyPatch, tmp_path: object, count: int | No
 
 def test_an_unknown_count_launches_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: object, capsys: pytest.CaptureFixture[str]):
     assert supervise(monkeypatch, tmp_path, None, 1.5) == []
-    assert "Only detected" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Only detected" not in out
+    assert "Cameras the system reports: 0" in out  # the inventory is printed once at launch, before any camera is opened
+
+
+def test_an_unreadable_inventory_is_said_and_the_cameras_launched_as_usual(monkeypatch: pytest.MonkeyPatch, tmp_path: object, capsys: pytest.CaptureFixture[str]):
+    config, _ = make_config(tmp_path)  # pyright: ignore[reportArgumentType]  # a tmp_path
+    FakeCameraProcess.launched = []
+    monkeypatch.setattr(multi, "count_video_devices", lambda _non_usb: 1)
+    monkeypatch.setattr(multi, "read_camera_inventory", lambda: None)
+    monkeypatch.setattr(multi, "Process", FakeCameraProcess)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    stop = multiprocessing.Event()
+    threading.Timer(1.5, stop.set).start()
+    multi.run(config, stop)
+    assert FakeCameraProcess.launched == [0]
+    assert "WARNING: the camera inventory could not be read; the cameras are counted and launched as usual" in capsys.readouterr().out
 
 
 def test_the_exact_count_launches_the_cameras_and_a_dead_one_waits_its_delay(monkeypatch: pytest.MonkeyPatch, tmp_path: object, capsys: pytest.CaptureFixture[str]):

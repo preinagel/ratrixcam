@@ -1,8 +1,9 @@
 import fcntl
 import os
+import re
 import shutil
 import subprocess
-from typing import ClassVar, Literal
+from typing import ClassVar, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -42,6 +43,49 @@ class Config(BaseModel):
     temp_path: str  # temporary folder for video files while streaming
 
 
+class PileUp(BaseModel):
+    """A pile-up of pixels at one end of a 256-level histogram, found from the histogram
+    alone by the calibration program's rule: at the top, where a camera's brightest output
+    piles up when the picture clips (the level is the camera's ceiling in that picture); at
+    the bottom, a black floor. found False means no pile-up of that shape in this picture,
+    not that the camera cannot clip."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    found: bool
+    level: int | None = None  # the peak level
+    edge: int | None = None  # the band's inner edge; share counts every pixel at or beyond it
+    share: float = 0.0
+    ratio: float | None = None  # the band's share per level over the comparison window's; None when nothing lies in the window
+
+
+class PictureStatistics(BaseModel):
+    """What a camera's picture looked like during its calibration measurement, in the
+    camera's own automatic mode, from frames sampled once a second (every second pixel in
+    each direction, as the recorder receives them); Y = 0.299 R + 0.587 G + 0.114 B.
+    Measurements only: nothing here judges the picture."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    frames: int  # frames sampled
+    y_mean: float  # means over the sampled frames of each frame's Y mean, percentiles and maximum
+    y_p1: float
+    y_p50: float
+    y_p99: float
+    y_max: float
+    noise: float | None  # frame-to-frame std of Y over root 2, median over consecutive samples; the samples are a
+    # second apart, so motion and scene detail raise it, not only the sensor; None with a single frame
+    hist_y: list[float]  # the share of pixels at each level 0-255, averaged over the sampled frames
+    hist_red: list[float]
+    hist_green: list[float]
+    hist_blue: list[float]
+    top: PileUp  # in hist_y
+    bottom: PileUp
+    top_red: PileUp  # a colour channel can clip before Y does
+    top_green: PileUp
+    top_blue: PileUp
+
+
 class CameraCalibration(BaseModel):
     """The frame rate one camera delivers when it streams alone, measured by the calibration
     program, with what identifies the camera and the mode the measurement holds for."""
@@ -62,6 +106,7 @@ class CameraCalibration(BaseModel):
     frames: int  # frames the measurement counted
     seconds: float  # over this long
     gaps: int  # intervals of more than 2.5 typical ones during the measurement: holes of two or more frames
+    picture: PictureStatistics | None = None  # the picture during the measurement; absent in files from before it was recorded
 
 
 class Calibration(BaseModel):
@@ -243,6 +288,165 @@ def count_video_devices(non_usb: set[str]) -> int | None:
     non_usb.clear()
     non_usb.update(present)
     return count
+
+
+# The camera inventory: what the system's own reports say about each camera, opening none.
+
+# Camera models tested with ratrixcam, by USB vendor id, product id and USB name string (two
+# share every id but the name). Information only: the inventory marks a matching camera as
+# tested and nothing else depends on it; what is known about each model, and whether it suits
+# a deployment, is in the documentation and GitHub #47.
+TESTED_MODELS: dict[tuple[int, int, str], str] = {
+    (0x0C45, 0x6369, "USB 2.0 Camera"): "Arducam OV2710 (Sonix), product 0x6369 'USB 2.0 Camera'",
+    (0x0C45, 0x6366, "USB Camera"): "Arducam OV2710 (Sonix), product 0x6366 'USB Camera'",
+    (0x0C45, 0x6366, "USB 2.0 Camera"): "Arducam OV2710 (Sonix), product 0x6366 'USB 2.0 Camera'",
+}
+
+UNIQUE_ID_PATTERN = re.compile(r"0x([0-9a-fA-F]+)([0-9a-fA-F]{4})([0-9a-fA-F]{4})")  # a USB camera's: location, vendor and product ids
+
+
+class UsbDevice(NamedTuple):
+    name: str
+    vendor: int | None
+    product: int
+    serial: str
+
+
+class CameraInventoryEntry(BaseModel):
+    """One camera the system reports, with its USB entry when it has one."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    expected_index: int  # OpenCV's index for it, by the sort order of the Unique IDs (see inventory_lines)
+    name: str  # the camera report's name for it
+    model: str  # its Model ID there
+    unique_id: str
+    location: int | None  # its USB location id, carried by a USB camera's Unique ID; None for another kind of camera
+    usb_name: str  # the USB report's name for it; "" without a USB entry
+    vendor: int | None
+    product: int | None
+    serial: str
+    tested: str  # the TESTED_MODELS description when its ids and USB name match one, else ""
+
+
+def system_report(data_type: str) -> str | None:
+    """The text of `system_profiler <data_type>`, which opens no camera; None after a line
+    when it fails or does not answer within DEVICE_COUNT_TIMEOUT (it is killed then)."""
+    try:
+        result = subprocess.run(
+            ["system_profiler", data_type], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=DEVICE_COUNT_TIMEOUT
+        )
+    except subprocess.TimeoutExpired:
+        print(f"WARNING: the system report {data_type} did not answer within {DEVICE_COUNT_TIMEOUT} s")
+        return None
+    except Exception as e:
+        print(f"WARNING: the system report {data_type} could not be read: {e}")
+        return None
+    return result.stdout
+
+
+def report_blocks(text: str) -> list[tuple[str, dict[str, str]]]:
+    """A system report's text as (heading, {key: value}) blocks: each line ending in a colon
+    opens a block, which holds the more deeply indented "key: value" lines that follow it
+    (the first value when a key repeats)."""
+    blocks: list[tuple[str, dict[str, str]]] = []
+    current: dict[str, str] | None = None
+    current_indent = -1
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip())
+        if stripped.endswith(":"):
+            current = {}
+            current_indent = indent
+            blocks.append((stripped[:-1], current))
+        elif current is not None and indent > current_indent and ": " in stripped:
+            key, value = stripped.split(": ", 1)
+            _ = current.setdefault(key, value)
+    return blocks
+
+
+def _hex_value(text: str | None) -> int | None:
+    match = re.match(r"\s*0x([0-9a-fA-F]+)", text or "")
+    return int(match.group(1), 16) if match else None
+
+
+def usb_devices(text: str) -> dict[int, UsbDevice]:
+    """The USB report's devices that carry a product id, by location id."""
+    devices: dict[int, UsbDevice] = {}
+    for name, values in report_blocks(text):
+        location, product = _hex_value(values.get("Location ID")), _hex_value(values.get("Product ID"))
+        if location is None or product is None:
+            continue
+        devices[location] = UsbDevice(name, _hex_value(values.get("Vendor ID")), product, values.get("Serial Number", ""))
+    return devices
+
+
+def camera_inventory(usb_text: str, camera_text: str) -> list[CameraInventoryEntry]:
+    """Every camera of the camera report (one block per "Unique ID" line, the entries
+    count_video_devices counts), in the sort order of the Unique ID strings, which is the
+    order OpenCV's backend was seen to number them in. A USB camera's Unique ID is its USB
+    location id in hex followed by its vendor and product ids, four hex digits each, which
+    joins it to its entry in the USB report (name, ids, serial number)."""
+    usb = usb_devices(usb_text)
+    found: list[tuple[str, str, str, int | None]] = []
+    for name, values in report_blocks(camera_text):
+        unique_id = values.get("Unique ID", "").strip()
+        if not unique_id:
+            continue
+        model = values.get("Model ID", "")
+        match = UNIQUE_ID_PATTERN.fullmatch(unique_id)
+        location = int(match.group(1), 16) if match and model.startswith(USB_MODEL_PREFIX) else None
+        found.append((unique_id, name, model, location))
+    found.sort(key=lambda f: f[0])
+    entries: list[CameraInventoryEntry] = []
+    for index, (unique_id, name, model, location) in enumerate(found):
+        device = usb.get(location) if location is not None else None
+        tested = TESTED_MODELS.get((device.vendor, device.product, device.name), "") if device is not None and device.vendor is not None else ""
+        entries.append(
+            CameraInventoryEntry(
+                expected_index=index,
+                name=name,
+                model=model,
+                unique_id=unique_id,
+                location=location,
+                usb_name=device.name if device is not None else "",
+                vendor=device.vendor if device is not None else None,
+                product=device.product if device is not None else None,
+                serial=device.serial if device is not None else "",
+                tested=tested,
+            )
+        )
+    return entries
+
+
+def read_camera_inventory() -> list[CameraInventoryEntry] | None:
+    """The inventory from the system's own reports, opening no camera; None when the camera
+    report could not be read (a missing USB report only leaves the USB columns empty)."""
+    camera_text = system_report("SPCameraDataType")
+    if camera_text is None:
+        return None
+    return camera_inventory(system_report("SPUSBDataType") or "", camera_text)
+
+
+def inventory_lines(entries: list[CameraInventoryEntry]) -> list[str]:
+    """The inventory as lines for the terminal: one per camera, then the clause on the index.
+    A camera of an unknown model is listed like any other."""
+    lines = [f"Cameras the system reports: {len(entries)}"]
+    if not entries:
+        return lines + ["  none; if cameras are plugged in, check the cables, the hub's power and the terminal's camera permission"]
+    lines.append(f"  {'expected index':>14}  {'USB location':<12}  {'vendor:product':<15}  {'serial':<12}  name")
+    for e in entries:
+        location = f"0x{e.location:08x}" if e.location is not None else "not USB"
+        ids = f"0x{e.vendor:04x}:0x{e.product:04x}" if e.vendor is not None and e.product is not None else "-"
+        tested = f"  (tested with ratrixcam: {e.tested})" if e.tested else ""
+        lines.append(f"  {e.expected_index:>14}  {location:<12}  {ids:<15}  {(e.serial or '-')[:12]:<12}  {e.usb_name or e.name}{tested}")
+    lines.append(
+        "  The expected index is the sort order of the cameras' Unique IDs, which is how OpenCV numbered them on the rigs tested; "
+        + "it is expected, not guaranteed: confirm it once per rig (cover one lens and see which index goes dark)"
+    )
+    return lines
 
 
 # Assumed write rate of one camera, used to estimate how long a drive will last. A ballpark

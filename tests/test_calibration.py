@@ -12,7 +12,7 @@ import pytest
 from test_camera_measure import FakeCapture
 from test_run_metadata import make_config
 
-from ratrixcam_utils import Calibration, CameraCalibration, calibration_path, load_calibration
+from ratrixcam_utils import Calibration, CameraCalibration, PileUp, calibration_path, load_calibration
 
 if TYPE_CHECKING:  # the real module for the checker; at run time the suite skips without OpenCV
     import ratrixcam_calibrate as calibrate
@@ -121,6 +121,71 @@ def test_a_camera_that_delivers_nothing_in_one_session_is_tried_again_and_measur
     out = capsys.readouterr().out
     assert "WARNING: camera subj001_cam1 delivered no frame while settling (no first frame in 0 s, or none for 0 s after that) (attempt 1 of 3)" in out
     assert "trying again in 0 s" in out and "left out" not in out
+    # the measurement's frames fed the picture statistics (one sample a second: a single frame here) and they went into the entry
+    assert entry.picture is not None and entry.picture.frames >= 1 and entry.picture.noise is None
+    assert "  picture: Y mean" in out and "frame(s) sampled" in out
+    calibration = Calibration(calibrated="2026-12-02 10:00:00", code_version="abc1234", config_file="cfg.json", cameras=[entry])
+    assert Calibration.model_validate_json(calibration.model_dump_json()) == calibration  # the file round-trips with the picture in it
+    # (an older file without a picture still loads: the round-trip test at the top uses an entry without one)
+
+
+def shares(levels_shares: list[tuple[int, float]]) -> list[float]:
+    """A histogram from (level, weight) pairs, normalised to shares."""
+    h = [0.0] * 256
+    for level, share in levels_shares:
+        h[level] += share
+    total = sum(h)
+    return [v / total for v in h]
+
+
+SMOOTH = [(level, 1.0) for level in range(40, 200)]
+
+
+def test_the_pile_up_rule_on_synthetic_histograms():
+    pile_244 = SMOOTH + [(243, 1.0), (244, 25.0), (245, 12.0)] + [(level, 0.01) for level in range(247, 256)]
+    top = calibrate.pile_up(shares(pile_244), "top")
+    assert top.found and top.level == 244 and top.edge == 243 and top.ratio is None  # found despite stray pixels above it; nothing in the window
+    pile_255 = SMOOTH + [(254, 8.0), (255, 30.0)]
+    top = calibrate.pile_up(shares(pile_255), "top")
+    assert top.found and top.level == 255
+    against_a_baseline = [(level, 1.0) for level in range(40, 251)] + [(255, 30.0)]  # the window just below the band holds pixels
+    top = calibrate.pile_up(shares(against_a_baseline), "top")
+    assert top.found and top.level == 255 and top.ratio is not None and 16 < top.ratio < 18  # 30 over two levels against 8 pixels in a 9-level window
+    assert not calibrate.pile_up(shares(SMOOTH), "top").found and not calibrate.pile_up(shares(SMOOTH), "bottom").found
+    floor = [(0, 50.0), (1, 10.0)] + [(level, 1.0) for level in range(10, 120)]
+    bottom = calibrate.pile_up(shares(floor), "bottom")
+    assert bottom.found and bottom.level == 0 and bottom.share > 0.3
+    almost_all_clipped = [(255, 95.0), (254, 4.0)] + [(level, 0.02) for level in range(150, 254)]  # a bright tail, no dark pixels
+    assert not calibrate.pile_up(shares(almost_all_clipped), "bottom").found
+    mid_range_patch = SMOOTH + [(150, 60.0)]  # a uniform patch mid-range is not a pile-up: too far from either end
+    assert not calibrate.pile_up(shares(mid_range_patch), "top").found and not calibrate.pile_up(shares(mid_range_patch), "bottom").found
+    alone = calibrate.pile_up(shares([(255, 1.0)]), "top")
+    assert alone.found and alone.ratio is None  # nothing at all in the comparison window
+    assert calibrate.pile_up([0.0] * 256, "top") == PileUp(found=False)
+
+
+def test_the_picture_statistics_on_synthetic_frames():
+    import numpy as np
+    import numpy.typing as npt
+
+    rng = np.random.default_rng(0)
+    stats = calibrate.PictureStats()
+    for _ in range(5):
+        frame: npt.NDArray[np.uint8] = np.full((480, 640, 3), 100, dtype=np.uint8)
+        frame[:, :64] = 255  # a tenth of the picture clipped
+        frame[:, 64:128] = 0  # a tenth black
+        frame[:, 128:] = 100 + rng.integers(0, 3, (480, 512, 3), dtype=np.uint8)  # the rest grey with a little noise
+        stats.add(frame)
+    stats.add(np.zeros((480, 640), dtype=np.uint8))  # a frame without three channels is skipped
+    picture = stats.result()
+    assert picture is not None and picture.frames == 5
+    assert abs(sum(picture.hist_y) - 1) < 1e-6 and len(picture.hist_y) == 256 == len(picture.hist_red) == len(picture.hist_blue)
+    assert picture.top.found and picture.top.level == 255 and 9 < picture.top.share * 100 < 11
+    assert picture.bottom.found and picture.bottom.level == 0 and 9 < picture.bottom.share * 100 < 11
+    assert picture.top_red.found and picture.top_green.found and picture.top_blue.found
+    assert picture.noise is not None and picture.noise < 2
+    assert picture.y_p1 == 0 and 98 < picture.y_p50 < 104 and picture.y_max == 255 and 100 < picture.y_mean < 130  # a tenth black: p1 is 0
+    assert calibrate.PictureStats().result() is None
 
 
 def test_a_camera_that_stops_delivering_is_abandoned_without_waiting_out_the_measurement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):

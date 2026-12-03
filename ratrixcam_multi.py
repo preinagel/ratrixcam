@@ -19,8 +19,10 @@ from ratrixcam_utils import (
     Config,
     count_video_devices,
     ensure_dir_exists,
+    inventory_lines,
     load_settings,
     place_offline_stills,
+    read_camera_inventory,
     stills_dir,
 )
 
@@ -72,6 +74,13 @@ def run(config: Config, stop_event: Event, abort_event: Event | None = None, cal
         return
 
     place_offline_stills(config)
+
+    inventory = read_camera_inventory()  # what the system reports about the cameras, once, before any is opened
+    if inventory is None:
+        print("WARNING: the camera inventory could not be read; the cameras are counted and launched as usual")
+    else:
+        for line in inventory_lines(inventory):
+            print(line)
 
     print("Multicam: Starting cameras...")
 

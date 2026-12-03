@@ -20,24 +20,168 @@ k only then, so another count stops the calibration before any camera is opened.
 goes beside the config unless -o says otherwise, and holds an entry for every camera that
 delivered frames; a camera that failed every attempt is reported and left out, and the
 camera program measures it at launch. A camera's entry holds only for the mode it was made
-in; recalibrate after changing a camera, its mode, or its port."""
+in; recalibrate after changing a camera, its mode, or its port.
+
+The measurement also records what the camera's picture looked like, in its own automatic
+mode, from the frames the measurement hands out once a second (PictureStatistics in the
+entry: Y mean and percentiles, frame-to-frame noise, the 256-level histograms of Y and of
+each colour channel, and the pile-ups found in them, where the picture clips at the top or
+sits on a black floor at the bottom). Measurements only; nothing here judges a picture."""
 
 import argparse
+import math
 import os
+import statistics
 import sys
 import time
 from datetime import datetime
+from typing import Literal, cast
 
 import cv2
+import numpy as np
+import numpy.typing as npt
+from cv2.typing import MatLike
 
 from ratrixcam_naming import camera_name, code_version
 from ratrixcam_server import FIRST_FRAME_WAIT, GIVE_UP_SECONDS, measure_camera
-from ratrixcam_utils import Calibration, CameraCalibration, Config, calibration_path, count_video_devices, load_settings
+from ratrixcam_utils import (
+    Calibration,
+    CameraCalibration,
+    Config,
+    PictureStatistics,
+    PileUp,
+    calibration_path,
+    count_video_devices,
+    load_settings,
+)
 
 DISCARD_SECONDS = 30.0  # the camera streams this long before the measurement starts
 MEASURE_SECONDS = 300.0  # the measurement: 9000 frames at 30 fps, a rate good to about a hundredth
 ATTEMPTS = 3  # sessions a camera gets before it is left out
 RETRY_PAUSE = 5.0  # seconds from a failed session's release to the next attempt, as the supervisor's relaunch delay
+
+# The pile-up rule's parameters (shares of the picture's pixels, and histogram levels).
+STRAY = 1e-4  # a level holding less than this share counts as stray pixels
+REGION = 16  # the pile-up is looked for within this many levels of the outermost non-stray level
+PEAK_HALF = 1  # the pile-up is its peak level +- this many levels (compression smears it)
+GAP = 3  # levels between the pile-up and the comparison window
+WINDOW = 9  # levels in the comparison window
+RATIO = 3.0  # the pile-up's share per level must be at least this many times the window's
+MIN_SHARE = 1e-3  # and its total share at least this
+EDGE = 32  # a pile-up lies within this many levels of its end (0 or 255): a camera's output range
+# ends there, also a reduced one (16-235)
+# How the rule was checked before it came here: on synthetic histograms (a pile-up at 244 with
+# stray pixels above it, one at 255, smooth pictures with none, a black floor, an almost fully
+# clipped picture with no false floor; these are the tests); on lossless live frames of one
+# camera model on an eight-camera rig (ceilings found at 253-255 wherever pixels reached the
+# top, none on unclipped pictures, black floors at 0-10 on dark settings); and on re-encoded
+# recordings of three models over a day of changing room light (each model showed its own
+# consistent ceiling, about 242, 237-239 and 252-253 in the recorded video against 244-245,
+# 244-245 and 255 live: compression shifts and smears the levels; mid-range "floors" found in
+# two frames led to the EDGE limit). Known limits: a small clipped area (under about half a
+# percent of the picture) can fall below the thresholds, especially in compressed video; a
+# uniform bright surface just inside the ceiling can look like a pile-up; a colour channel can
+# clip before Y does, which is why the channels get their own top pile-ups.
+
+
+def pile_up(hist: list[float], side: Literal["top", "bottom"]) -> PileUp:
+    """A pile-up at one end of a histogram (shares per level 0-255, summing to 1), from the
+    histogram alone: skip the levels holding less than STRAY from that end inward; within
+    REGION levels of the outermost remaining level take the level with the most pixels as the
+    peak; the pile-up is the peak +- PEAK_HALF levels, and its share per level is compared
+    with the mean share per level of a WINDOW of levels further in, GAP levels away; it is
+    found if that ratio is at least RATIO, the band holds at least MIN_SHARE, and the peak
+    lies within EDGE levels of its end, so that a uniform patch mid-range is not taken for
+    one. The reported share is every pixel at or beyond the band's inner edge."""
+    h = list(hist) if side == "top" else list(reversed(hist))
+
+    def level(i: int) -> int:
+        return i if side == "top" else 255 - i
+
+    hi = 255
+    while hi > 0 and h[hi] < STRAY:
+        hi -= 1
+    if h[hi] < STRAY:
+        return PileUp(found=False)
+    region_low = max(0, hi - REGION + 1)
+    peak = max(range(region_low, hi + 1), key=lambda i: h[i])
+    if peak < 256 - EDGE:
+        return PileUp(found=False)
+    band = range(max(0, peak - PEAK_HALF), min(255, peak + PEAK_HALF) + 1)
+    in_band = sum(h[i] for i in band)
+    share = sum(h[band.start :])
+    window_high = band.start - GAP
+    window = [h[i] for i in range(max(0, window_high - WINDOW + 1), window_high + 1)] if window_high >= 0 else []
+    base = sum(window) / len(window) if window else 0.0
+    per_level = in_band / len(band)
+    ratio = per_level / base if base > 0 else math.inf
+    found = ratio >= RATIO and in_band >= MIN_SHARE
+    return PileUp(found=found, level=level(peak), edge=level(band.start), share=share, ratio=None if ratio == math.inf else ratio)
+
+
+class PictureStats:
+    """Accumulates the picture statistics over the frames it is given, which measure_camera
+    hands out once a second through on_frame during the measurement: no camera is opened
+    twice and nothing is added to the schedule. Every second pixel in each direction is
+    used, as in the sandbox where the rule was checked. A frame without three channels is
+    skipped."""
+
+    def __init__(self) -> None:
+        self.hist_y: npt.NDArray[np.float64] = np.zeros(256)
+        self.hist_c: npt.NDArray[np.float64] = np.zeros((3, 256))
+        self.previous: npt.NDArray[np.float32] | None = None
+        self.previous_shape: tuple[int, ...] = ()
+        self.noises: list[float] = []
+        self.rows: list[tuple[float, float, float, float, float]] = []
+
+    def add(self, frame: MatLike) -> None:
+        sub8: npt.NDArray[np.uint8] = np.asarray(frame, dtype=np.uint8)[::2, ::2]
+        shape = cast(tuple[int, ...], sub8.shape)
+        if len(shape) != 3 or shape[2] != 3:
+            return
+        sub = sub8.astype(np.float32)
+        y: npt.NDArray[np.float32] = 0.114 * sub[..., 0] + 0.587 * sub[..., 1] + 0.299 * sub[..., 2]  # the frame is BGR
+        if self.previous is not None and self.previous_shape == shape:
+            self.noises.append(float(cast(np.float64, (y - self.previous).std())) / math.sqrt(2))
+        self.previous, self.previous_shape = y, shape
+        n = y.size
+        self.hist_y += np.bincount(np.clip(np.rint(y), 0, 255).astype(np.int64).ravel(), minlength=256) / n
+        for k in range(3):
+            self.hist_c[k] += np.bincount(sub8[..., k].ravel().astype(np.int64), minlength=256)[:256] / n
+        p1, p50, p99 = cast(list[float], np.percentile(y, (1, 50, 99)).tolist())
+        self.rows.append((float(cast(np.float64, y.mean())), p1, p50, p99, float(cast(np.float64, y.max()))))
+
+    def result(self) -> PictureStatistics | None:
+        """The statistics so far; None before any frame."""
+        if not self.rows:
+            return None
+        n = len(self.rows)
+        means = [sum(column) / n for column in zip(*self.rows)]
+        hist_y = [v / n for v in cast(list[float], self.hist_y.tolist())]
+        channels = cast(list[list[float]], self.hist_c.tolist())
+        red, green, blue = ([v / n for v in channels[k]] for k in (2, 1, 0))
+        return PictureStatistics(
+            frames=n,
+            y_mean=means[0],
+            y_p1=means[1],
+            y_p50=means[2],
+            y_p99=means[3],
+            y_max=means[4],
+            noise=statistics.median(self.noises) if self.noises else None,
+            hist_y=hist_y,
+            hist_red=red,
+            hist_green=green,
+            hist_blue=blue,
+            top=pile_up(hist_y, "top"),
+            bottom=pile_up(hist_y, "bottom"),
+            top_red=pile_up(red, "top"),
+            top_green=pile_up(green, "top"),
+            top_blue=pile_up(blue, "top"),
+        )
+
+
+def describe_pile_up(p: PileUp) -> str:
+    return f"{p.level}: {p.share * 100:.2f} %" if p.found else "none"
 
 
 def attempt_camera(
@@ -61,8 +205,11 @@ def attempt_camera(
         if settled is None:
             return f"delivered no frame while settling ({no_frame})"
         print(f"  measuring for {measure:.0f} s...", flush=True)
+        stats = PictureStats()
         started = time.monotonic()
-        measured = measure_camera(capture, seconds=measure, first_frame_wait=first_frame_wait, give_up_after=give_up_after)
+        measured = measure_camera(
+            capture, seconds=measure, on_frame=stats.add, first_frame_wait=first_frame_wait, give_up_after=give_up_after
+        )
         seconds = time.monotonic() - started
     finally:
         capture.release()
@@ -78,6 +225,17 @@ def attempt_camera(
         print(f"WARNING: {measured.gaps} hole(s) of two or more frames during camera {name}'s measurement; the rate counts the frames that arrived")
     if (measured.width, measured.height) != (width, height):
         print(f"WARNING: camera {name} delivers {measured.width}x{measured.height}, not the {width}x{height} requested")
+    picture = stats.result()
+    if picture is not None:
+        noise = f"{picture.noise:.2f}" if picture.noise is not None else "-"
+        print(
+            f"  picture: Y mean {picture.y_mean:.1f}, p1/p50/p99/max {picture.y_p1:.0f}/{picture.y_p50:.0f}/{picture.y_p99:.0f}/{picture.y_max:.0f}, "
+            + f"noise {noise}, top pile-up {describe_pile_up(picture.top)}, bottom pile-up {describe_pile_up(picture.bottom)} "
+            + f"({picture.frames} frame(s) sampled)"
+        )
+        channels = [f"{c} at {p.level}" for c, p in (("red", picture.top_red), ("green", picture.top_green), ("blue", picture.top_blue)) if p.found]
+        if channels and not picture.top.found:
+            print(f"  colour channel pile-up without one in Y: {', '.join(channels)}")
     return CameraCalibration(
         index=index,
         name=name,
@@ -92,6 +250,7 @@ def attempt_camera(
         frames=measured.frames,
         seconds=seconds,
         gaps=measured.gaps,
+        picture=picture,
     )
 
 
