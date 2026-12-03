@@ -45,6 +45,13 @@ in this session's permissions, so these notes are the persistent record.
   daylight: `uvc/.venv/bin/python uvc/probe.py load 2>&1 | tee uvc/logs/load-run2.log`.
   Report afterwards: one page, count table first, windows second, gap histogram last;
   log and JSON stay in uvc/logs, uncommitted (gitignored).
+  The user asked (2026-12-02) that the report include my caveats to the reviewer: the
+  shortfall is only as accurate as the wire rates (0.25 fps off = ~0.8 points; the two kind
+  C units read 29.3 and 29.6 fps in 3 s usbload reads, too short to settle), so compare the
+  received-rate column; bare readers decode only (no encoding or writing, unlike the
+  recorder); one hour cannot show a loss that builds over days; a count shortfall cannot
+  say where below the process a frame was lost (camera, bus or macOS); the 213 KB/frame
+  payload ceiling at 800 B/microframe is untested (frame sizes not visible via OpenCV).
 - Lesson: when a request needs another person or tool, say so before preparing commands;
   explain third parties ("the developer", "the owner") in the user's terms.
 - Operator instructions: `uvc/DIM_LIGHT_TEST.md` (unfrozen; mine to update; repo
