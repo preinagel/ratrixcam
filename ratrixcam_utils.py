@@ -61,9 +61,9 @@ class PileUp(BaseModel):
 
 class PictureStatistics(BaseModel):
     """What a camera's picture looked like during its calibration measurement, in the
-    camera's own automatic mode, from frames sampled once a second (every second pixel in
-    each direction, as the recorder receives them); Y = 0.299 R + 0.587 G + 0.114 B.
-    Measurements only: nothing here judges the picture."""
+    camera's own automatic mode, from frames sampled once a second, each with the frame that
+    followed it (every second pixel in each direction, as the recorder receives them);
+    Y = 0.299 R + 0.587 G + 0.114 B. Measurements only: nothing here judges the picture."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
@@ -73,12 +73,15 @@ class PictureStatistics(BaseModel):
     y_p50: float
     y_p99: float
     y_max: float
-    noise: float | None  # frame-to-frame std of Y over root 2, median over consecutive samples; the samples are a
-    # second apart, so motion and scene detail raise it, not only the sensor; None with a single frame
-    hist_y: list[float]  # the share of pixels at each level 0-255, averaged over the sampled frames
-    hist_red: list[float]
-    hist_green: list[float]
-    hist_blue: list[float]
+    noise: float | None  # std of the difference in Y between a sampled frame and the frame that followed it, over
+    # root 2, median over the samples: adjacent frames, so mostly the sensor's noise (motion and scene detail still
+    # add to it); None when no sample had a frame after it
+    pixels: int  # pixels in a sampled frame (every second one in each direction)
+    hist_y: list[int]  # pixels at each level 0-255 in a sampled frame, averaged over the samples and rounded; the share
+    # of the picture at a level is the count over pixels
+    hist_red: list[int]
+    hist_green: list[int]
+    hist_blue: list[int]
     top: PileUp  # in hist_y
     bottom: PileUp
     top_red: PileUp  # a colour channel can clip before Y does

@@ -23,14 +23,16 @@ camera program measures it at launch. A camera's entry holds only for the mode i
 in; recalibrate after changing a camera, its mode, or its port.
 
 The measurement also records what the camera's picture looked like, in its own automatic
-mode, from the frames the measurement hands out once a second (PictureStatistics in the
-entry: Y mean and percentiles, frame-to-frame noise, the 256-level histograms of Y and of
-each colour channel, and the pile-ups found in them, where the picture clips at the top or
-sits on a black floor at the bottom). Measurements only; nothing here judges a picture."""
+mode, from a frame sampled once a second and the frame that follows it (PictureStatistics
+in the entry: Y mean and percentiles, the noise between two adjacent frames, the 256-level
+histograms of Y and of each colour channel, and the pile-ups found in them, where the
+picture clips at the top or sits on a black floor at the bottom). Measurements only;
+nothing here judges a picture."""
 
 import argparse
 import math
 import os
+import re
 import statistics
 import sys
 import time
@@ -119,37 +121,63 @@ def pile_up(hist: list[float], side: Literal["top", "bottom"]) -> PileUp:
     return PileUp(found=found, level=level(peak), edge=level(band.start), share=share, ratio=None if ratio == math.inf else ratio)
 
 
-class PictureStats:
-    """Accumulates the picture statistics over the frames it is given, which measure_camera
-    hands out once a second through on_frame during the measurement: no camera is opened
-    twice and nothing is added to the schedule. Every second pixel in each direction is
-    used, as in the sandbox where the rule was checked. A frame without three channels is
-    skipped."""
+PICTURE_SAMPLE_SECONDS = 1.0  # how often the measurement's frames are sampled for the picture statistics
 
-    def __init__(self) -> None:
+
+class PictureStats:
+    """Accumulates the picture statistics over the frames it is given: every frame of the
+    measurement, through measure_camera's on_frame with still_every 0, so that no camera is
+    opened twice and nothing is added to the schedule. It samples a frame every `every`
+    seconds for the histograms, percentiles and means, and takes the frame that follows the
+    sample, its neighbour about a frame interval later, for the noise: the difference between
+    two adjacent frames is mostly the sensor's noise, where frames a second apart would show
+    the scene's motion. Every other frame costs only a clock check. Every second pixel in each
+    direction is used, as in the sandbox where the rule was checked. A frame without three
+    channels is skipped."""
+
+    def __init__(self, every: float = PICTURE_SAMPLE_SECONDS) -> None:
+        self.every: float = every
+        self.next_at: float = 0.0
         self.hist_y: npt.NDArray[np.float64] = np.zeros(256)
         self.hist_c: npt.NDArray[np.float64] = np.zeros((3, 256))
-        self.previous: npt.NDArray[np.float32] | None = None
-        self.previous_shape: tuple[int, ...] = ()
+        self.pending: npt.NDArray[np.float32] | None = None  # a sample's Y, waiting for its neighbour
+        self.pending_shape: tuple[int, ...] = ()
+        self.pixels: int = 0  # in a sampled frame
         self.noises: list[float] = []
         self.rows: list[tuple[float, float, float, float, float]] = []
 
     def add(self, frame: MatLike) -> None:
-        sub8: npt.NDArray[np.uint8] = np.asarray(frame, dtype=np.uint8)[::2, ::2]
-        shape = cast(tuple[int, ...], sub8.shape)
+        if self.pending is not None:  # the frame after a sample: the noise between the two
+            sub8, shape = self._subsampled(frame)
+            if len(shape) == 3 and shape[2] == 3 and shape == self.pending_shape:
+                self.noises.append(float(cast(np.float64, (self._luminance(sub8) - self.pending).std())) / math.sqrt(2))
+            self.pending = None
+            return
+        now = time.monotonic()
+        if now < self.next_at:
+            return
+        sub8, shape = self._subsampled(frame)
         if len(shape) != 3 or shape[2] != 3:
             return
-        sub = sub8.astype(np.float32)
-        y: npt.NDArray[np.float32] = 0.114 * sub[..., 0] + 0.587 * sub[..., 1] + 0.299 * sub[..., 2]  # the frame is BGR
-        if self.previous is not None and self.previous_shape == shape:
-            self.noises.append(float(cast(np.float64, (y - self.previous).std())) / math.sqrt(2))
-        self.previous, self.previous_shape = y, shape
-        n = y.size
+        self.next_at = now + self.every
+        y = self._luminance(sub8)
+        self.pending, self.pending_shape = y, shape
+        n = self.pixels = y.size
         self.hist_y += np.bincount(np.clip(np.rint(y), 0, 255).astype(np.int64).ravel(), minlength=256) / n
         for k in range(3):
             self.hist_c[k] += np.bincount(sub8[..., k].ravel().astype(np.int64), minlength=256)[:256] / n
         p1, p50, p99 = cast(list[float], np.percentile(y, (1, 50, 99)).tolist())
         self.rows.append((float(cast(np.float64, y.mean())), p1, p50, p99, float(cast(np.float64, y.max()))))
+
+    @staticmethod
+    def _subsampled(frame: MatLike) -> tuple[npt.NDArray[np.uint8], tuple[int, ...]]:
+        sub8: npt.NDArray[np.uint8] = np.asarray(frame, dtype=np.uint8)[::2, ::2]
+        return sub8, cast(tuple[int, ...], sub8.shape)
+
+    @staticmethod
+    def _luminance(sub8: npt.NDArray[np.uint8]) -> npt.NDArray[np.float32]:
+        sub = sub8.astype(np.float32)
+        return 0.114 * sub[..., 0] + 0.587 * sub[..., 1] + 0.299 * sub[..., 2]  # the frame is BGR
 
     def result(self) -> PictureStatistics | None:
         """The statistics so far; None before any frame."""
@@ -157,9 +185,13 @@ class PictureStats:
             return None
         n = len(self.rows)
         means = [sum(column) / n for column in zip(*self.rows)]
-        hist_y = [v / n for v in cast(list[float], self.hist_y.tolist())]
+        hist_y = [v / n for v in cast(list[float], self.hist_y.tolist())]  # shares, for the rule
         channels = cast(list[list[float]], self.hist_c.tolist())
         red, green, blue = ([v / n for v in channels[k]] for k in (2, 1, 0))
+
+        def counts(shares: list[float]) -> list[int]:  # pixels per level in a sampled frame, for the file
+            return [round(s * self.pixels) for s in shares]
+
         return PictureStatistics(
             frames=n,
             y_mean=means[0],
@@ -168,10 +200,11 @@ class PictureStats:
             y_p99=means[3],
             y_max=means[4],
             noise=statistics.median(self.noises) if self.noises else None,
-            hist_y=hist_y,
-            hist_red=red,
-            hist_green=green,
-            hist_blue=blue,
+            pixels=self.pixels,
+            hist_y=counts(hist_y),
+            hist_red=counts(red),
+            hist_green=counts(green),
+            hist_blue=counts(blue),
             top=pile_up(hist_y, "top"),
             bottom=pile_up(hist_y, "bottom"),
             top_red=pile_up(red, "top"),
@@ -207,8 +240,8 @@ def attempt_camera(
         print(f"  measuring for {measure:.0f} s...", flush=True)
         stats = PictureStats()
         started = time.monotonic()
-        measured = measure_camera(
-            capture, seconds=measure, on_frame=stats.add, first_frame_wait=first_frame_wait, give_up_after=give_up_after
+        measured = measure_camera(  # every frame reaches the accumulator (still_every 0), which samples once a second
+            capture, seconds=measure, on_frame=stats.add, still_every=0.0, first_frame_wait=first_frame_wait, give_up_after=give_up_after
         )
         seconds = time.monotonic() - started
     finally:
@@ -297,6 +330,16 @@ def calibrate(
     )
 
 
+NUMBER_LIST = re.compile(r"\[\s+((?:-?\d+(?:\.\d+)?,\s+)*-?\d+(?:\.\d+)?)\s+\]")  # an indented JSON list of numbers
+
+
+def calibration_json(calibration: Calibration) -> str:
+    """The file's text: indented, but with each list of numbers on one line, since the four
+    histograms of a camera are 1,024 values and would otherwise take a line each."""
+    text = calibration.model_dump_json(indent=2)
+    return NUMBER_LIST.sub(lambda m: "[" + re.sub(r",\s+", ", ", m.group(1)) + "]", text) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ratrixcam frame-rate calibration, one camera at a time")
     _ = parser.add_argument("-c", "--config", type=str, required=True, help="the camera config file")
@@ -328,7 +371,7 @@ def main() -> int:
     calibration = calibrate(config, config_file, discard, measure, ATTEMPTS, RETRY_PAUSE)
     try:
         with open(output, "w") as f:
-            _ = f.write(calibration.model_dump_json(indent=2) + "\n")
+            _ = f.write(calibration_json(calibration))
     except OSError as e:
         print(f"ERROR: cannot write the calibration file {output}: {e.strerror or e}")
         return 1

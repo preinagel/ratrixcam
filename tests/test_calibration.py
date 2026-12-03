@@ -122,10 +122,14 @@ def test_a_camera_that_delivers_nothing_in_one_session_is_tried_again_and_measur
     assert "WARNING: camera subj001_cam1 delivered no frame while settling (no first frame in 0 s, or none for 0 s after that) (attempt 1 of 3)" in out
     assert "trying again in 0 s" in out and "left out" not in out
     # the measurement's frames fed the picture statistics (one sample a second: a single frame here) and they went into the entry
-    assert entry.picture is not None and entry.picture.frames >= 1 and entry.picture.noise is None
+    assert entry.picture is not None and entry.picture.frames >= 1 and entry.picture.noise is not None  # the sample and its neighbour
     assert "  picture: Y mean" in out and "frame(s) sampled" in out
     calibration = Calibration(calibrated="2026-12-02 10:00:00", code_version="abc1234", config_file="cfg.json", cameras=[entry])
-    assert Calibration.model_validate_json(calibration.model_dump_json()) == calibration  # the file round-trips with the picture in it
+    text = calibrate.calibration_json(calibration)
+    assert Calibration.model_validate_json(text) == calibration  # the file round-trips with the picture in it
+    hist_lines = [line for line in text.splitlines() if '"hist_' in line]
+    assert len(hist_lines) == 4 and all(line.rstrip(",").endswith("]") and line.count(",") >= 255 for line in hist_lines)  # one line each
+    assert text.count("\n") < 80  # the rest stays indented, a field per line
     # (an older file without a picture still loads: the round-trip test at the top uses an entry without one)
 
 
@@ -169,8 +173,8 @@ def test_the_picture_statistics_on_synthetic_frames():
     import numpy.typing as npt
 
     rng = np.random.default_rng(0)
-    stats = calibrate.PictureStats()
-    for _ in range(5):
+    stats = calibrate.PictureStats(every=0)  # sample at every call: frames 1, 3 and 5 are samples, 2, 4 and 6 their neighbours
+    for _ in range(6):
         frame: npt.NDArray[np.uint8] = np.full((480, 640, 3), 100, dtype=np.uint8)
         frame[:, :64] = 255  # a tenth of the picture clipped
         frame[:, 64:128] = 0  # a tenth black
@@ -178,14 +182,28 @@ def test_the_picture_statistics_on_synthetic_frames():
         stats.add(frame)
     stats.add(np.zeros((480, 640), dtype=np.uint8))  # a frame without three channels is skipped
     picture = stats.result()
-    assert picture is not None and picture.frames == 5
-    assert abs(sum(picture.hist_y) - 1) < 1e-6 and len(picture.hist_y) == 256 == len(picture.hist_red) == len(picture.hist_blue)
+    assert picture is not None and picture.frames == 3 and len(stats.noises) == 3
+    assert picture.pixels == 240 * 320  # every second pixel in each direction
+    for hist in (picture.hist_y, picture.hist_red, picture.hist_green, picture.hist_blue):  # counts per level in a sampled frame
+        assert len(hist) == 256 and abs(sum(hist) - picture.pixels) <= 128 and all(isinstance(v, int) for v in hist)
+    assert 0.09 < picture.hist_y[255] / picture.pixels < 0.11 and 0.09 < picture.hist_y[0] / picture.pixels < 0.11
     assert picture.top.found and picture.top.level == 255 and 9 < picture.top.share * 100 < 11
     assert picture.bottom.found and picture.bottom.level == 0 and 9 < picture.bottom.share * 100 < 11
     assert picture.top_red.found and picture.top_green.found and picture.top_blue.found
     assert picture.noise is not None and picture.noise < 2
     assert picture.y_p1 == 0 and 98 < picture.y_p50 < 104 and picture.y_max == 255 and 100 < picture.y_mean < 130  # a tenth black: p1 is 0
     assert calibrate.PictureStats().result() is None
+    # at the default cadence, frames in quick succession give one sample and one neighbour
+    paced = calibrate.PictureStats()
+    for _ in range(4):
+        paced.add(np.full((48, 64, 3), 100, dtype=np.uint8))
+    picture = paced.result()
+    assert picture is not None and picture.frames == 1 and picture.noise == 0.0
+    # a sample whose neighbour never came (the measurement ended) leaves the noise unknown
+    lone = calibrate.PictureStats()
+    lone.add(np.full((48, 64, 3), 100, dtype=np.uint8))
+    picture = lone.result()
+    assert picture is not None and picture.frames == 1 and picture.noise is None
 
 
 def test_a_camera_that_stops_delivering_is_abandoned_without_waiting_out_the_measurement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
