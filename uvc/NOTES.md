@@ -36,7 +36,15 @@ in this session's permissions, so these notes are the persistent record.
   (2) joint load with the camera developer's USB-clock probe: NOT RUN (developer
   unavailable; `probe.py load --leave 01141000` is ready). Offered instead: all eight
   cameras in the four-day layout, bare readers, 30-60 min (needs `load` to allow no
-  --leave); offer sent to the reviewer, awaiting answer.
+  --leave); offer ACCEPTED by the reviewer (2026-12-02) with requirements: loss by COUNT
+  (received vs wire rate x elapsed; wire rates A 29.60, B 30.55, C 29.35; a 50 ms gap
+  threshold miscounts host pacing skips as losses), shortfall per 10-min window, gap
+  histogram in hand-over units labelled gaps, run record (time window, room lights, map),
+  60 min, IN DAYLIGHT (the recorder's loss rose with daylight; a dark run is no evidence).
+  Built and tested offline (2fe3e39). Command for when the user hands the rig back in
+  daylight: `uvc/.venv/bin/python uvc/probe.py load 2>&1 | tee uvc/logs/load-run2.log`.
+  Report afterwards: one page, count table first, windows second, gap histogram last;
+  log and JSON stay in uvc/logs, uncommitted (gitignored).
 - Lesson: when a request needs another person or tool, say so before preparing commands;
   explain third parties ("the developer", "the owner") in the user's terms.
 - Operator instructions: `uvc/DIM_LIGHT_TEST.md` (unfrozen; mine to update; repo
