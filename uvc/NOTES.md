@@ -25,8 +25,20 @@ in this session's permissions, so these notes are the persistent record.
 - General findings report: `uvc/DIM_LIGHT_FINDINGS.md`. The detailed per-camera report on
   the deployment runs is kept untracked at
   `uvc/logs/lab-docs/DIM_LIGHT_RESULTS_deployment_2026-11-25.md` for the user's lab docs.
-- **The lab rig is on loan to the camera developer** (since 2026-11-24). Run no camera
-  script in any mode until the user hands it back explicitly.
+- **The lab rig is taken back by the user** (2026-12-02, after usbload-run1). Run no camera
+  script in any mode until the user hands it back explicitly. (Before: on loan to the camera
+  developer from 2026-11-24; lent to me 2026-12-02 for the dev reviewer's two requests.)
+- **Dev reviewer's requests (2026-12-02):** (1) committed USB payload per mode: DONE,
+  `probe.py usbload`, log `uvc/logs/usbload-run1.log` (untracked). A, C and B at 640x480:
+  800 B/microframe (alt 3) at both 640x480 and 800x600; B asked for 800x600 gets 1280x720,
+  1600 B (alt 4); 3200 B per hub = 53 % of the 6000 B periodic limit, so reservation is not
+  the limit. Lead: 800 B/uframe caps a frame at ~213 KB at 30 fps. Relayed by the user.
+  (2) joint load with the camera developer's USB-clock probe: NOT RUN (developer
+  unavailable; `probe.py load --leave 01141000` is ready). Offered instead: all eight
+  cameras in the four-day layout, bare readers, 30-60 min (needs `load` to allow no
+  --leave); offer sent to the reviewer, awaiting answer.
+- Lesson: when a request needs another person or tool, say so before preparing commands;
+  explain third parties ("the developer", "the owner") in the user's terms.
 - Operator instructions: `uvc/DIM_LIGHT_TEST.md` (unfrozen; mine to update; repo
   https://github.com/preinagel/ratrixcam.git, branch `uvc-prototype`). Deployment rigs are
   offline (wifi only for git pull); files come back on a thumb drive; do not tell operators
