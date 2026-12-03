@@ -1,0 +1,89 @@
+TEST COMMANDS FOR RECORDING RIGS (ratrixcam, branch uvc-prototype)
+==================================================================
+
+Run every command in Terminal on the rig's Mac. Each one starts with "cd" into the test
+folder, so it works from any Terminal window.
+
+For ALL tests:
+- The recorder must NOT be running. Stop the recording as usual and close its Terminal
+  windows, and close any other program that uses a camera (Photo Booth, FaceTime, Zoom).
+- Leave the cameras, lamps, filters and hoods as they are for a recording, unless a test
+  below says otherwise.
+- The first time a test opens a camera, macOS may ask whether Terminal may use the camera:
+  click Allow.
+
+
+0. GET OR UPDATE THE TEST CODE
+------------------------------
+Needs the network (on an offline rig, turn wifi on for this step only).
+
+If ~/Desktop/ratrixcam-uvc does not exist yet on this Mac:
+
+    cd ~/Desktop && git clone --branch uvc-prototype https://github.com/preinagel/ratrixcam.git ratrixcam-uvc
+
+If it exists, update it:
+
+    cd ~/Desktop/ratrixcam-uvc && git pull
+
+If "git" is missing, follow step 1b of uvc/DIM_LIGHT_TEST.md. Tests 1 and 2 need nothing
+else: they use the recorder's own python3, OpenCV and numpy.
+
+
+1. CAMERA INVENTORY (opens no camera; a few seconds)
+----------------------------------------------------
+Lists every camera on the Mac: name, USB vendor and product id, serial number, USB
+location, and the OpenCV index it is expected to have. Notes any camera of a model already
+tested with ratrixcam. Use it to find out which camera models a rig has.
+
+    cd ~/Desktop/ratrixcam-uvc && python3 uvc/rig_check.py --skip-images --json rig-inventory.json
+
+Setup: none (it only lists what is plugged in).
+Bring back: rig-inventory.json (in ~/Desktop/ratrixcam-uvc) and the Terminal output.
+
+
+2. RIG CHECK: INVENTORY + IMAGE CHECK (read-only; about 5 s per camera)
+-----------------------------------------------------------------------
+Inventory as in test 1, then opens each camera in turn in its own automatic mode (no
+setting is changed) and measures: frame rate, failed reads, brightness (mean and
+percentiles), frame-to-frame noise, the full brightness histogram, and whether the
+brightest pixels pile up at the camera's ceiling (clipping) or the darkest at a black floor.
+Measurements only; it makes no judgement of whether a picture is good enough.
+
+    cd ~/Desktop/ratrixcam-uvc && python3 uvc/rig_check.py --hist --json rig-check.json
+
+Run it in up to three conditions, renaming the output file each time so none is
+overwritten (change the name after --json):
+
+  2a. Recording conditions, cage empty (no animal in view):
+        ... --json rig-check-empty.json
+  2b. Recording conditions WITH AN ANIMAL in view of the cameras (the animal's presence
+      changes brightness, clipping and noise; this is the condition recordings will have):
+        ... --json rig-check-animal.json
+  2c. Only if the rig has cameras of a model not yet seen under its lighting (test 1 shows
+      the models): run 2a or 2b on that rig as well.
+
+Write down for each run: date and time, rig and stations, whether an animal was in view,
+and anything unusual.
+Bring back: each rig-check-*.json (in ~/Desktop/ratrixcam-uvc) and the Terminal output.
+
+
+3. EXPOSURE AND GAIN SWEEP WITH PICTURES (optional; only if exposure work resumes)
+----------------------------------------------------------------------------------
+Exposure control is NOT part of release 1.0. Run this only if asked. It WRITES camera
+settings (manual exposure and gain) and puts every camera back to automatic at the end.
+It needs the full install in uvc/DIM_LIGHT_TEST.md, step 1 (libusb and the uvc/.venv
+environment). About 2 minutes per camera; it asks four questions at the start and packs
+everything into one zip file named on its last line.
+
+Sweep of 0.5, 1, 2 and 5 ms exposures (for bright views that clip at 2 ms), best run with
+an animal in view:
+
+    cd ~/Desktop/ratrixcam-uvc && uvc/.venv/bin/python uvc/probe.py dimsweep --exposures 5 10 20 50
+
+If a run is stopped early or ends with an error, put every camera back to automatic:
+
+    cd ~/Desktop/ratrixcam-uvc && mkdir -p uvc/results && uvc/.venv/bin/python uvc/probe.py restore --kind all 2>&1 | tee uvc/results/dim-restore.log
+
+Full instructions: uvc/DIM_LIGHT_TEST.md.
+Bring back: the zip file from ~/Desktop/ratrixcam-uvc/uvc/results/ (and dim-restore.log if
+the restore was run).
