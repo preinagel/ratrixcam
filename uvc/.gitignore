@@ -5,3 +5,5 @@ logs/dimtestresults/
 logs/dim-2*/
 logs/*.zip
 logs/lab-docs/
+logs/usbload-*
+logs/load-*

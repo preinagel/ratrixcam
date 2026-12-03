@@ -167,8 +167,14 @@ class Proc:
         c.set(3, w), c.set(4, h)
         c.dev.alt = probe.ioreg_alt_settings()[(c.dev.loc, 1)] or 3
         self.cap = c
-        summ = {"label": a["--label"], "opened": True, "seconds": 600.0, "frames": 18000, "expected_at_30fps": 18000,
-                "failed_reads": 0, "gaps": 0, "stalls": [], "stall_seconds": 0, "stop": "time"}
+        rate = float(a["--wire-rate"])
+        summ = {"label": a["--label"], "opened": True, "seconds": 600.0, "elapsed_from_first_frame": 600.0,
+                "frames": 18000, "wire_rate": rate, "expected": rate * 600, "shortfall_pct": 100 * (1 - 18000 / (rate * 600)),
+                "received_rate": 30.0, "windows": [{"window": 0, "from_s": 0, "seconds": 600.0, "frames": 18000,
+                                                    "expected": rate * 600, "shortfall_pct": 1.0}],
+                "handover_ms": 33.1, "gap_histogram": dict(probe.handover_bins([0.0331] * 5, 0.0331)),
+                "longest_gap": 0.07, "expected_at_30fps": 18000, "failed_reads": 0, "stalls": [],
+                "stall_seconds": 0, "stop": "time"}
         self.stdout = io.StringIO(f"  FORMAT x\nSOAK_SUMMARY {json.dumps(summ)}\n")
 
     def wait(self):
@@ -190,7 +196,8 @@ sys.modules["usb"].core = usb_core
 INDEX[4].alt = 3   # the developer's probe streams its camera (index 4 = 0x01141000)
 REQUESTS.clear()
 largs = dict(map=out_json, leave=f"{LEAVE:08x}", minutes=10.0, report=10.0, stall=1.0, verify=5.0,
-             layout_800=["A", "C"], no_cue=True)
+             layout_800=["A", "C"], no_cue=True, json=os.path.join(tmp, "load-leave.json"), window=600.0,
+             wire_rates=None, lights="on", daylight="yes")
 buf = io.StringIO()
 with redirect_stdout(buf):
     probe.cmd_load(types.SimpleNamespace(**largs))
@@ -201,7 +208,78 @@ check("load: no request to the developer's camera", all(l != LEAVE for l, _w in 
 check("load: modes A/C 800x600, B 640x480",
       all((w, h) == ((800, 600) if INDEX[i].kind in "AC" else (640, 480)) for i, w, h in started))
 check("load: check OK reported", "check OK" in text)
-check("load: summary per camera", text.count("frames 18000") == 7)
+check("load: count table row per camera", text.count(" 18000 ") == 7)
+check("load: run record (lights, daylight, map)", "room lights on; daylight yes; index map index 0 = " in text)
+
+# All eight (no --leave): starts at once, no cue, all cameras streamed.
+for d in DEVS:
+    d.alt = 0
+started.clear()
+buf = io.StringIO()
+with redirect_stdout(buf):
+    probe.cmd_load(types.SimpleNamespace(**dict(largs, leave=None, no_cue=False, json=os.path.join(tmp, "load.json"))))
+text = buf.getvalue()
+check("load all: 8 readers started without a cue", len(started) == 8 and "READY" not in text)
+check("load all: check OK", "check OK" in text)
+res_all = json.load(open(os.path.join(tmp, "load.json")))
+check("load all: summaries JSON written", len(res_all["cameras"]) == 8)
+check("load all: JSON records lights, daylight, map, time window",
+      res_all["room_lights"] == "on" and len(res_all["map"]) == 8 and res_all["started"] and res_all["ended"])
+check("load all: wire rate per kind passed (B 30.55)",
+      all(v["wire_rate"] == {"A": 29.60, "B": 30.55, "C": 29.35}[v["kind"]] for v in res_all["cameras"].values()))
+check("load all: three tables printed", "1. Frame counts" in text and "2. Shortfall per 10 min window" in text
+      and "3. GAPS between delivered frames (not losses)" in text)
+
+# soakone on a simulated pacing: the camera makes frames at `rate`; the host hands over the
+# newest frame every 33.1 ms if there is a new one; `drop_every` camera frames lose one.
+class PacedCap(Cap):
+    rate, drop_every = 29.60, 0
+
+    def __init__(self, index):
+        super().__init__(index)
+        self.open, self.tick, self.made = True, 0, 0
+
+    def read(self):
+        while True:
+            self.tick += 1
+            tt = self.tick * 0.0331
+            newest = int(tt * self.rate)
+            fresh = [k for k in range(self.made + 1, newest + 1) if not (self.drop_every and k % self.drop_every == 0)]
+            self.made = max(self.made, newest)
+            if fresh:
+                t[0] = 5000.0 + tt
+                return True, types.SimpleNamespace(shape=(600, 800, 3), mean=lambda: 100.0)
+
+
+def soak_sim(rate, drop_every):
+    PacedCap.rate, PacedCap.drop_every = rate, drop_every
+    probe.open_capture = lambda cv2_, ns: PacedCap(ns.index)
+    t[0] = 5000.0
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        probe.cmd_soakone(types.SimpleNamespace(index=0, config="", width=800, height=600, fps=30, minutes=30.0,
+                                                report=60.0, stall=1.0, label="sim", brightness=False,
+                                                window=600.0, wire_rate=rate))
+    return json.loads(next(l for l in buf.getvalue().splitlines() if l.startswith("SOAK_SUMMARY "))[13:])
+
+
+clean = soak_sim(29.60, 0)
+check(f"soakone: no loss -> shortfall {clean['shortfall_pct']} % ~ 0", abs(clean["shortfall_pct"]) < 0.05)
+check(f"soakone: hand-over interval {clean['handover_ms']} ms = 33.1", abs(clean["handover_ms"] - 33.1) < 0.01)
+twos = clean["gap_histogram"]["2"]
+n_int = sum(clean["gap_histogram"].values())
+want2 = n_int * (1 / (29.60 * 0.0331) - 1)   # skipped hand-overs per delivered frame
+check(f"soakone: pacing gaps of 2 h present without loss ({twos}, expected {want2:.0f})", abs(twos - want2) < 30)
+check("soakone: three 10-min windows, each ~0 %", len(clean["windows"]) == 3
+      and all(abs(w["shortfall_pct"]) < 0.1 for w in clean["windows"]))
+lossy = soak_sim(29.60, 50)
+check(f"soakone: 2 % dropped -> shortfall {lossy['shortfall_pct']} % ~ 2", abs(lossy["shortfall_pct"] - 2.0) < 0.05)
+check("soakone: windows ~2 % each", all(abs(w["shortfall_pct"] - 2.0) < 0.1 for w in lossy["windows"]))
+b_cam = soak_sim(30.55, 0)
+check(f"soakone: camera faster than the host's hand-over: frames never handed over count "
+      f"({b_cam['shortfall_pct']} % ~ {100 * (1 - 1 / (30.55 * 0.0331)):.2f} %)",
+      abs(b_cam["shortfall_pct"] - 100 * (1 - 1 / (30.55 * 0.0331))) < 0.05)
+probe.open_capture = None
 
 # A kind B camera may not be left (the developer's probe runs at 800x600, kind A or C).
 try:

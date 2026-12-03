@@ -49,11 +49,15 @@ Sub-commands:
               alternate setting (IORegistry), so the bytes reserved per microframe; per-hub
               sums for kinds A and C at 800x600 and B at 640x480. Writes the index map to
               uvc/logs/usbload-<date-time>.json
-    load      read-only load for a joint test: every target camera except --leave (a USB
-              location), each in its own process (soakone), A and C at 800x600, B at
-              640x480, for --minutes, frame counts every --report s; index map from the
-              newest usbload JSON, checked against macOS's camera list; waits for Enter
-              (the cue); never opens or sends a request to the --leave camera
+    load      read-only load: every target camera in the newest usbload map (index map
+              checked against macOS's camera list), each in its own process (soakone), A
+              and C at 800x600, B at 640x480, 60 min by default. Asks whether the room
+              lights are on and whether there is daylight. Reports per camera frames
+              received against frames expected (wire rate per kind x elapsed; the shortfall
+              is the loss measure), the shortfall per 10 min window, and the gaps between
+              delivered frames as a histogram in hand-over intervals (gaps, not losses);
+              JSON copy in uvc/logs/load-<date-time>.json. With --leave <location> one A or
+              C camera is left to another probe (joint test; waits for Enter as the cue)
 
 Every sub-command that writes restores each target to its defaults in a finally block
 (manual first, then exposure and gain defaults, then AE mode auto) and reads them back.
@@ -1757,11 +1761,28 @@ def parse_streams(specs):
     return out
 
 
+def handover_bins(intervals, h):
+    """Histogram of frame-to-frame intervals in units of the hand-over interval h:
+    {"1": n, "2": n, ..., "9": n, "10+": n}, each interval counted at round(interval / h)
+    (at least 1). These are GAPS between delivered frames, not losses: a 2 occurs regularly
+    without any frame lost when the camera's rate is below the host's hand-over rate."""
+    out = {str(k): 0 for k in range(1, 10)}
+    out["10+"] = 0
+    for i in intervals:
+        k = max(1, round(i / h))
+        out["10+" if k >= 10 else str(k)] += 1
+    return out
+
+
 def cmd_soakone(args):
-    """Child of `soak`, read-only (cv2 only, no control requests): stream one index for
-    --minutes in this fresh process, report every --report s, log every gap of at least
+    """Child of `soak` and `load`, read-only (cv2 only, no control requests): stream one index
+    for --minutes in this fresh process, report every --report s, log every gap of at least
     --stall s between good frames, keep reading through a stall to see if frames return,
-    and end with one SOAK_SUMMARY line. Stops early if a recording starts."""
+    and end with one SOAK_SUMMARY line. Stops early if a recording starts.
+    The summary also holds: frames counted per --window s from the first frame; with
+    --wire-rate, frames expected (wire rate x elapsed) and the shortfall in total and per
+    window; the hand-over interval (median interval over the first HANDOVER_N frames) and
+    the histogram of all intervals in units of it (gaps, not losses)."""
     cv2 = import_cv2()
     ns = argparse.Namespace(index=args.index, config=args.config, width=args.width, height=args.height, fps=args.fps)
     cap = open_capture(cv2, ns)
@@ -1771,13 +1792,18 @@ def cmd_soakone(args):
         return
     t_start = time.monotonic()
     t_end = t_start + args.minutes * 60
-    last_good = None     # first frame starts the gap clock (opening takes time)
+    first = last_good = None   # first frame starts the clocks (opening takes time)
     stalls = []          # [start offset s, duration s, recovered]
     in_stall = None      # start offset of an ongoing stall
-    frames = failed = gaps = 0
-    win = {"frames": 0, "failed": 0, "sum": 0.0, "max_gap": 0.0, "gaps": 0}
+    frames = failed = 0
+    longest = 0.0
+    early, binned = [], None   # intervals until the hand-over interval is known; then the histogram
+    h = None
+    per_window = {}      # window number -> frames
+    win = {"frames": 0, "failed": 0, "sum": 0.0, "max_gap": 0.0}
     next_report = t_start + args.report
     stop_reason = "time"
+    t_stop = t_start
     try:
         while True:
             now_t = time.monotonic()
@@ -1786,18 +1812,28 @@ def cmd_soakone(args):
             ok, frame = cap.read()
             t = time.monotonic()
             if ok:
-                if last_good is not None:
+                if first is None:
+                    first = t
+                else:
                     gap = t - last_good
                     win["max_gap"] = max(win["max_gap"], gap)
-                    if gap * 1000 > GAP_MS:
-                        gaps += 1
-                        win["gaps"] += 1
+                    longest = max(longest, gap)
+                    if h is None:
+                        early.append(gap)
+                        if len(early) >= HANDOVER_N:
+                            h = sorted(early)[len(early) // 2]
+                            binned = handover_bins(early, h)
+                    else:
+                        k = max(1, round(gap / h))
+                        binned["10+" if k >= 10 else str(k)] += 1
                 if in_stall is not None:
                     stalls[-1][1], stalls[-1][2] = round(t - t_start - in_stall, 2), True
                     print(f"  [{now()}] {tag} STALL ENDED after {stalls[-1][1]:.1f} s: frames resumed", flush=True)
                     in_stall = None
                 last_good = t
                 frames += 1
+                w = int((t - first) // args.window)
+                per_window[w] = per_window.get(w, 0) + 1
                 win["frames"] += 1
                 if args.brightness:
                     win["sum"] += float(frame.mean())
@@ -1815,10 +1851,10 @@ def cmd_soakone(args):
                 mean = win["sum"] / win["frames"] if win["frames"] and args.brightness else float("nan")
                 print(f"  [{now()}] {tag} +{(t - t_start) / 60:4.1f} min: frames={win['frames']} "
                       f"fps={win['frames'] / span:4.1f} failed_reads={win['failed']} "
-                      f"gaps>{GAP_MS}ms={win['gaps']} longest_gap={win['max_gap']:.3f} s"
+                      f"longest_gap={win['max_gap']:.3f} s"
                       + (f" mean_brightness={mean:5.1f}" if args.brightness else "")
                       + (" (IN STALL)" if in_stall is not None else ""), flush=True)
-                win = {"frames": 0, "failed": 0, "sum": 0.0, "max_gap": 0.0, "gaps": 0}
+                win = {"frames": 0, "failed": 0, "sum": 0.0, "max_gap": 0.0}
                 next_report += args.report
                 if os.path.exists(RECORDING_FLAG):
                     stop_reason = "recording started"
@@ -1827,12 +1863,31 @@ def cmd_soakone(args):
     except KeyboardInterrupt:
         stop_reason = "interrupted"
     finally:
+        t_stop = min(time.monotonic(), t_end)
         cap.release()
     if in_stall is not None:
         stalls[-1][1] = round(time.monotonic() - t_start - in_stall, 2)
     dur = time.monotonic() - t_start
-    summary = {"label": tag, "opened": True, "seconds": round(dur, 1), "frames": frames,
-               "expected_at_30fps": int(dur * 30), "failed_reads": failed, "gaps": gaps, "stalls": stalls,
+    if h is None and early:
+        h = sorted(early)[len(early) // 2]
+        binned = handover_bins(early, h)
+    elapsed = t_stop - first if first is not None else 0.0
+    windows = []
+    for k in range(int(elapsed // args.window) + (1 if elapsed % args.window > 0 else 0)):
+        span = min(args.window, elapsed - k * args.window)
+        row = {"window": k, "from_s": k * args.window, "seconds": round(span, 1), "frames": per_window.get(k, 0)}
+        if args.wire_rate:
+            row["expected"] = round(args.wire_rate * span, 1)
+            row["shortfall_pct"] = round(100 * (1 - row["frames"] / row["expected"]), 3) if row["expected"] else None
+        windows.append(row)
+    summary = {"label": tag, "opened": True, "seconds": round(dur, 1), "elapsed_from_first_frame": round(elapsed, 2),
+               "frames": frames, "wire_rate": args.wire_rate,
+               "expected": round(args.wire_rate * elapsed, 1) if args.wire_rate else None,
+               "shortfall_pct": round(100 * (1 - frames / (args.wire_rate * elapsed)), 3) if args.wire_rate and elapsed else None,
+               "received_rate": round((frames - 1) / elapsed, 4) if elapsed and frames > 1 else None,
+               "windows": windows, "handover_ms": round(h * 1000, 3) if h else None, "gap_histogram": binned,
+               "longest_gap": round(longest, 4),
+               "expected_at_30fps": int(dur * 30), "failed_reads": failed, "stalls": stalls,
                "stall_seconds": round(sum(s[1] or 0 for s in stalls), 2), "stop": stop_reason}
     print(f"SOAK_SUMMARY {json.dumps(summary)}", flush=True)
 
@@ -1905,7 +1960,8 @@ def cmd_soak(args):
 
 USB2_MICROFRAME = 7500          # bytes per 125 us microframe at 480 Mb/s
 USB2_PERIODIC = 6000            # 80 % of it: the most USB 2.0 lets periodic (isochronous) transfers take
-GAP_MS = 50                     # a gap between good frames longer than this (1.5 frame intervals at 30 fps) is counted
+HANDOVER_N = 300                # intervals whose median is taken as the host's hand-over interval
+WIRE_RATES = {"A": 29.60, "B": 30.55, "C": 29.35}   # fps per kind, from the dev reviewer's soak analysis (2026-12-02)
 USBLOAD_MODES = [("tag", 320, 240), ("640x480", 640, 480), ("800x600", 800, 600)]
 
 
@@ -2091,12 +2147,13 @@ def latest_usbload():
 
 
 def cmd_load(args):
-    """Read-only load for a joint test: stream every target camera except --leave, each in
-    its own new process (soakone), kinds --layout-800 at 800x600 and the rest at 640x480,
+    """Read-only load: stream every target camera in the usbload map (or every one except
+    --leave, for a joint test with another probe on that camera), each in its own new
+    process (soakone), kinds --layout-800 at 800x600 and the rest at 640x480,
     for --minutes, with per-window frame counts every --report s. The index of each camera
     comes from the usbload map (checked against macOS's camera list now); the --leave camera
-    is never opened and never sent a request. Waits for Enter (the owner's cue) before it
-    starts. After --verify s it checks, from the IORegistry and the commits of its own
+    is never opened and never sent a request. With --leave it waits for Enter (the cue)
+    before it starts; without, it starts at once. After --verify s it checks, from the IORegistry and the commits of its own
     cameras, that exactly its cameras stream at the expected modes; if not, it stops them."""
     guard()
     be = usb_backend()
@@ -2112,7 +2169,7 @@ def cmd_load(args):
     for m in mapping.values():
         KIND_OF[m["location"]] = m["kind"]
     expect, _cams = expected_indices([m["location"] for m in mapping.values()])
-    leave = int(args.leave, 16)
+    leave = int(args.leave, 16) if args.leave else None
     print(f"[{now()}] LOAD: map {path}")
     problems = []
     for index, m in sorted(mapping.items()):
@@ -2120,34 +2177,55 @@ def cmd_load(args):
             problems.append(f"index {index}: 0x{m['location']:08x} is not connected now")
         elif expect.get(m["location"]) != index:
             problems.append(f"index {index}: 0x{m['location']:08x} is now expected at index {expect.get(m['location'])}")
-    if leave not in {m["location"] for m in mapping.values()}:
+    if leave is None:
+        pass
+    elif leave not in {m["location"] for m in mapping.values()}:
         problems.append(f"--leave 0x{leave:08x} is not in the map")
     elif KIND_OF[leave] not in args.layout_800:
         problems.append(f"--leave 0x{leave:08x} is kind {KIND_OF[leave]}, not one of {'/'.join(args.layout_800)}")
     if problems:
         sys.exit("stopped, nothing opened:\n  " + "\n  ".join(problems))
-    leave_index = expect[leave]
     plan = []
     for index, m in sorted(mapping.items()):
         if m["location"] == leave:
             continue
         w, h = (800, 600) if m["kind"] in args.layout_800 else (640, 480)
         plan.append((index, m, w, h))
-    print(f"  NEVER OPENED, never sent a request (left to the developer's probe): index {leave_index}, "
-          f"kind {KIND_OF[leave]} at 0x{leave:08x} (lab-rig port {rig_port(by_loc[leave])})")
+    if leave is not None:
+        print(f"  NEVER OPENED, never sent a request (left to the other probe): index {expect[leave]}, "
+              f"kind {KIND_OF[leave]} at 0x{leave:08x} (lab-rig port {rig_port(by_loc[leave])})")
     for index, m, w, h in plan:
         print(f"  load: index {index} kind {m['kind']} at 0x{m['location']:08x} (lab-rig port {m['port']}) at {w}x{h} @ 30")
-    print(f"  {args.minutes:g} min, a report line per camera every {args.report:g} s")
-    if not args.no_cue:
-        print(f"\n[{now()}] READY. Press Enter when the owner gives the cue (Ctrl-C to cancel; nothing is open yet).", flush=True)
+    rates = dict(WIRE_RATES)
+    for spec in args.wire_rates or []:
+        k, v = spec.split("=")
+        rates[k] = float(v)
+    for index, m, w, h in plan:
+        if m["kind"] not in rates:
+            sys.exit(f"no wire rate for kind {m['kind']} (give --wire-rates {m['kind']}=<fps>)")
+    print(f"  {args.minutes:g} min; frame counts every {args.report:g} s; shortfall per {args.window / 60:g} min window; "
+          f"wire rates (fps) " + ", ".join(f"{k} {v:.2f}" for k, v in sorted(rates.items())))
+    lights, daylight = args.lights, args.daylight
+    try:
+        while lights not in ("on", "off"):
+            lights = input("Are the room lights on? Type on or off, then Enter: ").strip().lower()
+        while daylight not in ("yes", "no"):
+            daylight = input("Is there daylight in the room? Type yes or no, then Enter: ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(f"[{now()}] cancelled before any camera was opened")
+    print(f"  RUN RECORD: room lights {lights}; daylight {daylight}; index map " + "; ".join(
+        f"index {i} = 0x{m['location']:08x} kind {m['kind']} port {m['port']}" for i, m in sorted(mapping.items())))
+    if leave is not None and not args.no_cue:
+        print(f"\n[{now()}] READY. Press Enter on the cue (Ctrl-C to cancel; nothing is open yet).", flush=True)
         try:
             input()
         except (KeyboardInterrupt, EOFError):
             sys.exit(f"[{now()}] cancelled before any camera was opened")
     alts = ioreg_alt_settings()
-    dev_streaming = any(v for k, v in alts.items() if k[0] == leave)
-    print(f"[{now()}] CUE. Developer's camera 0x{leave:08x} "
-          + ("is streaming (IORegistry alt > 0)" if dev_streaming else "is NOT streaming yet (IORegistry alt 0)"))
+    if leave is not None:
+        print(f"[{now()}] CUE. Camera 0x{leave:08x} (other probe) "
+              + ("is streaming (IORegistry alt > 0)" if any(v for k, v in alts.items() if k[0] == leave)
+                 else "is NOT streaming (IORegistry alt 0)"))
     others = sorted({k[0] for k, v in alts.items() if v and k[0] != leave})
     if others:
         sys.exit(f"stopped, nothing opened: other cameras already streaming: {', '.join(f'0x{l:08x}' for l in others)}")
@@ -2156,9 +2234,11 @@ def cmd_load(args):
         label = f"index {index} kind {m['kind']} port {m['port']} {w}x{h}"
         cmd = [sys.executable, os.path.abspath(__file__), "soakone", "--index", str(index), "--width", str(w),
                "--height", str(h), "--fps", "30", "--minutes", str(args.minutes), "--report", str(args.report),
-               "--stall", str(args.stall), "--label", label]
+               "--stall", str(args.stall), "--label", label, "--window", str(args.window),
+               "--wire-rate", str(rates[m["kind"]])]
         children.append((label, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
-    print(f"[{now()}] started {len(children)} reader processes")
+    started_at = now()
+    print(f"[{started_at}] started {len(children)} reader processes")
     summaries = {}
 
     def relay(label, proc):
@@ -2196,8 +2276,8 @@ def cmd_load(args):
         if bad:
             stop_all("CHECK FAILED: " + "; ".join(bad))
         else:
-            print(f"[{now()}] check OK: exactly the {len(mine)} load cameras stream, each at its mode; "
-                  f"0x{leave:08x} untouched", flush=True)
+            print(f"[{now()}] check OK: exactly the {len(mine)} load cameras stream, each at its mode"
+                  + (f"; 0x{leave:08x} untouched" if leave is not None else ""), flush=True)
         for _, proc in children:
             proc.wait()
     except KeyboardInterrupt:
@@ -2206,17 +2286,55 @@ def cmd_load(args):
             proc.wait()
     for t in threads:
         t.join(timeout=5)
-    print(f"\n[{now()}] LOAD SUMMARY (per camera; never pooled)")
+    ended_at = now()
+    info = {label: (index, m) for (label, _), (index, m, _w, _h) in zip(children, plan)}
+    print(f"\n[{ended_at}] LOAD SUMMARY (per camera; never pooled). Run {started_at} to {ended_at}; "
+          f"room lights {lights}; daylight {daylight}")
+    print("  1. Frame counts. Expected = the kind's wire rate x the time from the camera's first frame to the end;")
+    print("     shortfall = 1 - received / expected (negative if more frames arrived than the wire rate predicts).")
+    print(f"  {'camera':<34} {'location':>10} {'seconds':>8} {'received':>9} {'wire fps':>8} {'expected':>9} "
+          f"{'shortfall':>9} {'recv fps':>8} {'failed':>6} {'stalls':>6} {'longest gap':>11}  stop")
     for label, _ in children:
-        s = summaries.get(label)
-        if not s:
-            print(f"  {label}: no summary (child failed)")
-        elif not s["opened"]:
-            print(f"  {label}: did not open")
-        else:
-            print(f"  {label}: {s['seconds']:.0f} s, frames {s['frames']} ({s['frames'] / s['seconds']:.2f} fps), "
-                  f"failed reads {s['failed_reads']}, gaps over {GAP_MS} ms {s.get('gaps', '?')}, "
-                  f"stalls {len(s['stalls'])} ({s['stall_seconds']:.1f} s); stopped by {s['stop']}")
+        s_ = summaries.get(label)
+        loc = info[label][1]["location"]
+        if not s_ or not s_.get("opened"):
+            print(f"  {label:<34} 0x{loc:08x} " + ("no summary (child failed)" if not s_ else "did not open"))
+            continue
+        sf = s_["shortfall_pct"]
+        stall_txt = f"{len(s_['stalls'])} ({s_['stall_seconds']:.0f} s)"
+        print(f"  {label:<34} 0x{loc:08x} {s_['elapsed_from_first_frame']:>8.0f} {s_['frames']:>9} {s_['wire_rate']:>8.2f} "
+              f"{s_['expected']:>9.0f} {(f'{sf:.2f} %' if sf is not None else '-'):>9} "
+              f"{(s_['received_rate'] or float('nan')):>8.3f} {s_['failed_reads']:>6} "
+              f"{stall_txt:>6} {s_['longest_gap']:>10.3f}s  {s_['stop']}")
+    ok_ = [summaries[l] for l, _ in children if summaries.get(l, {}).get("opened")]
+    print(f"\n  2. Shortfall per {args.window / 60:g} min window (% of expected; the last window may be shorter)")
+    nwin = max((len(x["windows"]) for x in ok_), default=0)
+    print(f"  {'camera':<34} " + " ".join(f"{f'{k * args.window / 60:g}-{(k + 1) * args.window / 60:g} min':>11}" for k in range(nwin)))
+    for label, _ in children:
+        s_ = summaries.get(label)
+        if s_ and s_.get("opened"):
+            cells = [f"{w_['shortfall_pct']:.2f} %" if w_.get("shortfall_pct") is not None else "-" for w_ in s_["windows"]]
+            print(f"  {label:<34} " + " ".join(f"{c:>11}" for c in cells))
+    print("\n  3. GAPS between delivered frames (not losses), in units of the hand-over interval h (the median")
+    print("     interval). A gap of 2 occurs regularly with no frame lost when the camera runs slower than the host.")
+    keys = [str(k) for k in range(1, 10)] + ["10+"]
+    print(f"  {'camera':<34} {'h ms':>6} " + " ".join(f"{k:>8}" for k in keys))
+    for label, _ in children:
+        s_ = summaries.get(label)
+        if s_ and s_.get("opened") and s_.get("gap_histogram"):
+            print(f"  {label:<34} {s_['handover_ms']:>6.2f} " + " ".join(f"{s_['gap_histogram'][k]:>8}" for k in keys))
+    out = args.json or os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
+                                    time.strftime("load-%Y-%m-%d-%H%M%S.json"))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w") as fh:
+        json.dump({"started": started_at, "ended": ended_at, "room_lights": lights, "daylight": daylight,
+                   "minutes": args.minutes, "window_s": args.window, "wire_rates": rates, "map_file": path,
+                   "map": {str(i): m for i, m in sorted(mapping.items())},
+                   "leave": args.leave,
+                   "cameras": {label: dict(summaries.get(label) or {}, index=info[label][0],
+                                           location=f"0x{info[label][1]['location']:08x}", kind=info[label][1]["kind"])
+                               for label, _ in children}}, fh, indent=1)
+    print(f"\n[{now()}] machine-readable copy: {out}")
 
 
 def restore_priority(dev, lay, value):
@@ -2310,6 +2428,8 @@ def main():
     so.add_argument("--height", type=int)
     so.add_argument("--fps", type=int)
     so.add_argument("--brightness", action="store_true", help="also report mean brightness per window")
+    so.add_argument("--window", type=float, default=600.0, help="seconds per frame-count window in the summary")
+    so.add_argument("--wire-rate", type=float, help="the camera's frame rate on the wire, for frames expected")
     so.set_defaults(fn=cmd_soakone)
     ul = sub.add_parser("usbload", help="read-only: committed USB payload and macOS alt setting per camera and mode")
     ul.add_argument("--seconds", type=float, default=3.0, help="seconds streamed per mode before reading")
@@ -2317,15 +2437,22 @@ def main():
     ul.add_argument("--layout-800", nargs="+", default=["A", "C"], help="kinds at 800x600 in the hub sums (default A C)")
     ul.add_argument("--json", help="output file (default uvc/logs/usbload-<date-time>.json)")
     ul.set_defaults(fn=cmd_usbload)
-    ld = sub.add_parser("load", help="read-only load for a joint test: every target camera but --leave, own processes")
-    ld.add_argument("--leave", required=True, help="USB location (hex) of the camera left to the developer's probe")
+    ld = sub.add_parser("load", help="read-only load: every target camera (or all but --leave), each in its own process")
+    ld.add_argument("--leave", help="USB location (hex) of a camera left to another probe (joint test); "
+                                    "default: none, every camera in the map is streamed")
     ld.add_argument("--map", help="usbload JSON with the index map (default: the newest in uvc/logs)")
-    ld.add_argument("--minutes", type=float, default=10.0)
+    ld.add_argument("--minutes", type=float, default=60.0)
     ld.add_argument("--report", type=float, default=10.0, help="seconds per frame-count window")
     ld.add_argument("--stall", type=float, default=1.0)
     ld.add_argument("--verify", type=float, default=5.0, help="seconds after start to check which cameras stream")
     ld.add_argument("--layout-800", nargs="+", default=["A", "C"], help="kinds streamed at 800x600 (default A C)")
-    ld.add_argument("--no-cue", action="store_true", help="start at once instead of waiting for Enter")
+    ld.add_argument("--no-cue", action="store_true", help="with --leave: start at once instead of waiting for Enter")
+    ld.add_argument("--json", help="machine-readable output (default uvc/logs/load-<date-time>.json)")
+    ld.add_argument("--window", type=float, default=600.0, help="seconds per shortfall window (default 600 = 10 min)")
+    ld.add_argument("--wire-rates", nargs="+", metavar="KIND=FPS",
+                    help="override the wire rates per kind (default A=29.60 B=30.55 C=29.35)")
+    ld.add_argument("--lights", choices=["on", "off"], help="room lights (asked if not given)")
+    ld.add_argument("--daylight", choices=["yes", "no"], help="daylight in the room (asked if not given)")
     ld.set_defaults(fn=cmd_load)
     rs = sub.add_parser("restore")
     rs.add_argument("--kind", choices=sorted(KINDS) + ["all"], default="A")
