@@ -17,7 +17,7 @@ layout is unknown:
 - on each camera while it streams at 640x480 MJPEG, 30 fps: it measures in auto, then sets
   manual exposure (default 2, 3, 4 and 10 ms) and at each steps gain through its range,
   measuring luminance statistics per step (Y mean and percentiles, temporal noise, shares
-  of clipped and black pixels, frame rate);
+  of pixels at Y >= 240 and >= 250 and at Y <= 5, frame rate);
 - it saves pictures (lossless stills at a selection of settings, two consecutive frames,
   a 3 s clip) and the system's camera lists, asks the operator four questions for the notes,
   and packs everything into one zip file per run, also when the run is interrupted;
@@ -71,9 +71,18 @@ The cameras' auto exposure does not meet the specification under real recording 
    candidate: for each camera take the longest exposure at or under the limit that does not
    clip at minimum gain, then raise gain until clipping or maximum gain. The thresholds
    (how much clipping, how bright is enough) are for the analysis team to set; the tool
-   reports the measures they would need (Y mean and percentiles, ge240/ge250, black share).
-   The clip measure must allow for the kind: decoded output clips at about 244-245 on kinds
-   A and B and at 255 on kind C (`REPORT.md`).
+   reports the measures they would need (Y mean and percentiles, the luminance histogram,
+   black share).
+   **Clipping is judged from each camera's observed histogram, not from a table of tested
+   camera models** (ruling, 2026-12-02). A camera's ceiling is the level where its brightest
+   pixels pile up, found from the histogram alone (the pile-up rule in `rig_check.py`,
+   described and checked in `RIG_CHECK.md`). A lookup table would be brittle: the ceiling
+   differs between models (decoded live output clipped at about 244-245 on two of the
+   tested models and at 255 on the third, `REPORT.md`) and between live and re-encoded
+   video (lower again in the recorder's files), and any untested camera would have no
+   entry. The fixed-level shares that `dimsweep` reports (Y >= 240 and >= 250) were chosen
+   around the tested models' ceilings and should be read with that in mind; a calibration
+   built for general use would take the ceiling from the camera's own histogram instead.
 3. **Very bright views need exposures under 2 ms.** In the example two views clipped heavily
    already at 2 ms, gain 0, and the estimate at 5 ms, gain 0 is Y about 220. The tool
    supports this: `--exposures 5 10 20 50` sweeps 0.5, 1, 2 and 5 ms (units of 0.1 ms).
