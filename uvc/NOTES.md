@@ -7,6 +7,12 @@ camera developer in `uvc/FRAME_DROPS.md`, and the tooling in `uvc/probe.py` and
 in this session's permissions, so these notes are the persistent record.
 
 ## CURRENT STATE (2026-11-25)
+- **Commit identity check (user, 2026-12-02): before EVERY commit,** run
+  `git config user.name` and `git config user.email` from the clone root and confirm the
+  email is `80356291+preinagel@users.noreply.github.com`. If it is anything else, stop and
+  tell the user instead of committing. Reason: a commit carrying a private address becomes
+  public history once pushed, and this clone committed with one until 2026-12-02; the
+  global git identity has been corrected, and this check guards against it reverting.
 - **Git scope rule (user, 2026-11-25): never commit pictures, test results (deployment logs,
   zips) or the user's comments.** Those belong in the lab's own documentation. Git reports
   cover general findings: whether the code can do what is wanted, and what constraints,
