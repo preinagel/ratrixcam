@@ -58,8 +58,8 @@ def move_file(
     naming it, and the shutdown cleanup finds such clips by listing temp and re-requests them
     through this same function with its own pause and retry_window (those clips were closed
     long ago, and the drive was checked just before). The clip's frame-time file travels
-    through the same function in its own process; when it is left in temp the clip's WARNING
-    names it and its own gives no line. Nothing is created unless save_root
+    through the same function in its own process and gives no line when it is left in temp:
+    it stays beside its clip, whose WARNING is the one line. Nothing is created unless save_root
     exists, so a vanished mount point never gets a folder of the same name on the system disk.
     Returns:
         True if the clip was moved
@@ -93,9 +93,8 @@ def move_file(
             except OSError:
                 pass
             if name.endswith(FRAME_TIMES_SUFFIX):
-                return False  # the clip's own warning names its frame-time file
-            with_times = " and its frame-time file" if os.path.isfile(os.path.join(os.path.dirname(temp_file), frame_times_filename(name))) else ""
-            print(f"WARNING: {name}{with_times} left in temp after {tries} {'try' if tries == 1 else 'tries'}: {problem}")
+                return False  # a frame-time file stays beside its clip, whose warning is the one line
+            print(f"WARNING: {name} left in temp after {tries} {'try' if tries == 1 else 'tries'}: {problem}")
             return False
         time.sleep(TRANSFER_RETRY_DELAY)
 
@@ -660,6 +659,13 @@ def run(
         print(f"Cam_server: Camera {params.name} delivered {frames} frame(s) in its warm-up, no rate to record at; closing it")
         capture.release()
         return
+    # the driver's own report is kept on record only when it disagrees with the measurement:
+    # a long record of silence is the case for trusting it one day
+    if (round(measured.reported_fps), measured.reported_width, measured.reported_height) != (measured.fps, measured.width, measured.height):
+        print(
+            f"Cam_server: the driver reports {measured.reported_fps:g} fps at {measured.reported_width}x{measured.reported_height} "
+            + f"for camera {params.name}, not what it delivers"
+        )
     fps = params.fps if abs(measured.fps - params.fps) <= FPS_TOLERANCE else measured.fps
     if (fps, measured.width, measured.height) != (params.fps, params.width, params.height):
         # nothing is said when the camera delivers what was asked
