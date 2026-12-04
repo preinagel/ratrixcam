@@ -196,20 +196,21 @@ def test_rate_watch_leaves_the_clips_before_the_rig_settled_alone():
 
 
 def test_a_steady_camera_holds_one_of_two_adjacent_counts():
-    watch = server.RateWatch("cam1", calibrated(29.6), settled_at=0.0)  # 29.6 x 60.03 = 1776.9 frames expected
-    assert watch.clip_closed(1777, 60.03, clip_started=10.0) is None  # the boundary fell after a frame
-    assert watch.clip_closed(1776, 60.03, clip_started=70.0) is None  # or before it
-    assert watch.clip_closed(1775, 60.03, clip_started=130.0) is not None  # any other count is a departure
+    watch = server.RateWatch("cam1", calibrated(29.6), settled_at=0.0)  # the opening frame plus 29.6 x 60.03 = 1777.9 frames expected
+    assert watch.clip_closed(1778, 60.03, clip_started=10.0) is None  # the boundary fell after a frame
+    assert watch.clip_closed(1777, 60.03, clip_started=70.0) is None  # or before it
+    assert watch.clip_closed(1776, 60.03, clip_started=130.0) is not None  # any other count is a departure
+    assert watch.clip_closed(1779, 60.03, clip_started=190.0) is not None
 
 
 def test_rate_watch_says_a_departure_once_and_the_return_once():
     watch = server.RateWatch("cam1", calibrated(29.6), settled_at=100.0)
-    assert watch.clip_closed(1777, 60.03, clip_started=120.0) is None  # its own rate
+    assert watch.clip_closed(1778, 60.03, clip_started=120.0) is None  # its own rate
     warning = watch.clip_closed(1497, 60.03, clip_started=180.0)
-    assert warning == "WARNING: camera cam1 delivered 1497 frames in a 60.0-s clip, 280 short of the 1777 expected at 29.60 fps"
+    assert warning == "WARNING: camera cam1 delivered 1497 frames in a 60.0-s clip, 281 short of the 1778 expected at 29.60 fps"
     assert watch.clip_closed(1497, 60.03, clip_started=240.0) is None  # still low: silent
-    assert watch.clip_closed(1776, 60.03, clip_started=300.0) == "camera cam1 delivers 29.60 fps again"
-    assert watch.clip_closed(1777, 60.03, clip_started=360.0) is None
+    assert watch.clip_closed(1777, 60.03, clip_started=300.0) == "camera cam1 delivers 29.60 fps again"
+    assert watch.clip_closed(1778, 60.03, clip_started=360.0) is None
     assert watch.clip_closed(1497, 60.03, clip_started=420.0) is not None  # a second departure is said again
     assert "more than" in str(server.RateWatch("cam2", calibrated(29.6), settled_at=0.0).clip_closed(1900, 60.03, clip_started=10.0))
 
@@ -232,15 +233,15 @@ def test_rate_watch_ignores_an_empty_clip():
 
 def test_the_shutdown_tally_counts_every_short_clip_not_only_the_one_that_was_said():
     watch = server.RateWatch("cam1", calibrated(30.55), settled_at=100.0)
-    assert watch.clip_closed(1833, 60.0, clip_started=10.0) is None  # before the rig settled: not compared
-    assert watch.clip_closed(1833, 60.0, clip_started=120.0) is None  # at its rate (1833 expected)
-    assert watch.clip_closed(1825, 60.0, clip_started=180.0) is not None  # 8 short: said
-    assert watch.clip_closed(1820, 60.0, clip_started=240.0) is None  # 13 short: silent, but counted
-    assert watch.clip_closed(1833, 60.0, clip_started=300.0) is not None  # back
-    assert watch.clip_closed(1840, 60.0, clip_started=360.0) is not None  # 7 over: said
-    assert watch.summary() == "camera cam1: 2 of 5 clips short of its 30.55 fps, 21 frames in all, worst 13, 1 clip(s) over"
+    assert watch.clip_closed(1834, 60.0, clip_started=10.0) is None  # before the rig settled: not compared
+    assert watch.clip_closed(1834, 60.0, clip_started=120.0) is None  # at its rate (the opening frame plus 1833 expected)
+    assert watch.clip_closed(1825, 60.0, clip_started=180.0) is not None  # 9 short: said
+    assert watch.clip_closed(1820, 60.0, clip_started=240.0) is None  # 14 short: silent, but counted
+    assert watch.clip_closed(1833, 60.0, clip_started=300.0) is not None  # back, at the other valid count
+    assert watch.clip_closed(1840, 60.0, clip_started=360.0) is not None  # 6 over: said
+    assert watch.summary() == "camera cam1: 2 of 5 clips short of its 30.55 fps, 23 frames in all, worst 14, 1 clip(s) over"
     steady = server.RateWatch("cam2", calibrated(29.6), settled_at=0.0)
-    for n, start in ((1777, 10.0), (1776, 70.0), (1777, 130.0)):
+    for n, start in ((1778, 10.0), (1777, 70.0), (1778, 130.0)):
         assert steady.clip_closed(n, 60.03, clip_started=start) is None
     assert steady.summary() == "camera cam2: all 3 clips at its 29.60 fps"
 

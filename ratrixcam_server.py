@@ -281,10 +281,11 @@ class Rate(NamedTuple):
 class RateWatch:
     """Compares each closed clip's frame count with what the camera's rate predicts for the
     clip's length and says so once when the clip departs, and once when the clips are back.
-    A steady camera's clips hold one of two adjacent counts, the clip boundary falling before
-    or after a frame, so the budget is one frame plus what the rate's own uncertainty amounts
-    to over the clip: next to nothing for a calibrated rate, several frames for a rate
-    measured in a few seconds at launch. A camera changes its rate mid-run on its own, for
+    A clip opens on a frame, at its time zero, and holds that frame plus the rate's frames
+    over its length, rounded down or up as the boundary falls before or after a frame: one
+    of two adjacent counts, so the budget is one frame plus what the rate's own uncertainty
+    amounts to over the clip: next to nothing for a calibrated rate, several frames for a
+    rate measured in a few seconds at launch. A camera changes its rate mid-run on its own, for
     one, when its auto-exposure lengthens the frame in dim light, which nothing on macOS
     controls (GitHub #51), or loses frames to a crowded USB link; without this the loss is
     silent. Clips started before `settled_at` (rig_settled_at) are not compared. A departure
@@ -310,7 +311,7 @@ class RateWatch:
         """The line to print for a clip of this many frames over this many seconds, or None."""
         if clip_started < self.settled_at or seconds <= 0:
             return None
-        expected = self.rate.fps * seconds
+        expected = self.rate.fps * seconds + 1  # the opening frame, then the rate's frames over the clip's length
         short = expected - frames
         departed = abs(short) > self.budget(seconds)
         self.clips += 1
