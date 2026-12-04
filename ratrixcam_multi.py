@@ -1,0 +1,237 @@
+import argparse
+import multiprocessing
+import os
+import shutil
+import signal
+import time
+from datetime import datetime
+from multiprocessing import Process
+from multiprocessing.synchronize import Event
+from threading import Thread
+from types import FrameType
+
+import ratrixcam_server
+from ratrixcam_naming import camera_name, still_path
+from ratrixcam_utils import (
+    BLANK_IMAGE,
+    CAMERA_LAUNCH_PAUSE,
+    Calibration,
+    Config,
+    count_video_devices,
+    ensure_dir_exists,
+    inventory_lines,
+    load_settings,
+    place_offline_stills,
+    read_camera_inventory,
+    stills_dir,
+)
+
+# NOT IMPLEMENTED, KEPT FOR A FUTURE VERSION: audio recording and TTL input (GitHub #13). The
+# code for them is commented out, not deleted, so that it can be revived with the config options
+# that would switch them on.
+# RECORDING_AUDIO = False
+# RECORDING_TTL = False
+
+
+SUPERVISOR_PASS = 1  # seconds between passes of the loop that counts the cameras and watches their processes
+# Seconds after a camera's process ended before it is launched again, counted by the clock and not
+# in passes, so that SUPERVISOR_PASS can change without changing it. A new process reopens a camera
+# without trouble from a second after a clean release, so the delay is only a brake on a camera
+# that dies again and again, each launch costing the running cameras frames (GitHub #52, #63): a
+# few seconds, so that a camera that dies at start-up is back after the give-up, this, and the
+# warm-up.
+CAMERA_RELAUNCH_DELAY = 5
+
+
+def run_without_handlers(
+    config: Config, camera_idx: int, stop_event: Event, abort_event: Event | None = None, calibration: Calibration | None = None
+):
+    _ = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    ratrixcam_server.run(config, camera_idx, stop_event, abort_event, calibration)
+
+
+# Main loop: every SUPERVISOR_PASS seconds, count the cameras and restart any camera process that
+# is not running, once its CAMERA_RELAUNCH_DELAY has passed
+def run(config: Config, stop_event: Event, abort_event: Event | None = None, calibration: Calibration | None = None):
+    """abort_event, when given and set by the launcher, tells each camera server at its own
+    shutdown to leave its last clip and its pending transfers in temp instead of waiting
+    for the drive; it is passed straight through to the servers, as is calibration, the
+    cameras' measured frame rates."""
+    print("Settings successfully loaded")
+
+    stills_folder = stills_dir(config.temp_path)
+    if not ensure_dir_exists(stills_folder):
+        print("ERROR: Stills folder does not exist and could not be created")
+        return
+
+    if not ensure_dir_exists(config.temp_path):
+        print("ERROR: Temp streaming folder does not exist and could not be created")
+        return
+
+    if not os.path.isdir(config.save_path):  # never created here; see ratrixcam_IO
+        print(f"ERROR: Save drive folder not found: {config.save_path}")
+        return
+
+    place_offline_stills(config)
+
+    inventory = read_camera_inventory()  # what the system reports about the cameras, once, before any is opened
+    if inventory is None:
+        print("WARNING: the camera inventory could not be read; the cameras are counted and launched as usual")
+    else:
+        for line in inventory_lines(inventory):
+            print(line)
+
+    print("Multicam: Starting cameras...")
+
+    num_cameras = len(config.cameras)
+    print('Expecting ',num_cameras,'cameras based on config file...')
+
+    camera_processes: list[Process | None] = [None for _ in range(num_cameras)]
+    camera_state: list[bool] = [False for _ in range(num_cameras)]
+    offline_since: list[float | None] = [None for _ in range(num_cameras)]  # when each dead process was found so
+    # p_TTL: Process | None = None  # TTL input, not implemented (see the top of the file)
+
+    devices = 0  # the last count that succeeded
+    non_usb: set[str] = set()  # the cameras that are not USB cameras, as warned about on the last pass
+    while not stop_event.is_set():
+        counted = count_video_devices(non_usb)
+        if counted is None:
+            have_all_cameras = False  # unknown this pass: nothing is launched; the cameras are still watched below
+        else:
+            # exactly the configured number, for launch and relaunch alike: process i opens
+            # device i, which is right only while the device list holds the configured cameras
+            # and nothing else; with one more counted, a dropped camera's relaunch would open
+            # the camera above it, already recorded by its own process (GitHub #66)
+            have_all_cameras = counted == num_cameras
+            if counted < num_cameras and counted != devices:
+                print(
+                    f"Only detected {counted}/{num_cameras} camera(s), waiting for all to be connected"
+                )
+            elif counted > num_cameras and counted != devices:
+                print(
+                    f"Detected {counted} camera(s), {num_cameras} configured: nothing is launched until the count matches "
+                    + "(configure the extra camera, or disconnect or disable it)"
+                )
+            devices = counted
+
+        launched_this_pass = False
+        for idx, (process, was_alive, camera_config) in enumerate(
+            zip(camera_processes, camera_state, config.cameras)
+        ):
+            name = camera_name(config.subject_prefix, camera_config.subjID, camera_config.view)
+            camera_state[idx] = process is not None and process.is_alive()
+            if camera_state[idx]: #still running
+                continue
+            if process is not None and offline_since[idx] is None:  # its process ended since the last pass
+                offline_since[idx] = time.monotonic()
+            if was_alive:  # not running, but was on the previous pass: indicate offline in GUI and terminal
+                try:
+                    _ = shutil.copyfile(BLANK_IMAGE, still_path(stills_folder, name))
+                except OSError as e:  # the still is cosmetic; the supervisor must outlive it
+                    print(f"WARNING: could not place the offline image for camera {name}: {e.strerror or e}")
+                print(
+                    f"Camera {name} went offline at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}; "
+                    + f"relaunched after {CAMERA_RELAUNCH_DELAY} s once all cameras are counted."
+                )
+            if not have_all_cameras:
+                continue
+            since = offline_since[idx]
+            if since is not None and time.monotonic() - since < CAMERA_RELAUNCH_DELAY:
+                continue  # a camera that went offline waits its delay; a camera never launched does not
+            # only when all devices are detected, try to re-launch the ones that went offline
+            try:
+                if launched_this_pass:  # another camera was launched within this pass of the loop:
+                    time.sleep(CAMERA_LAUNCH_PAUSE)  # wait a bit before launching another one
+                cam_proc = Process(
+                    target=run_without_handlers,
+                    args=(config, idx, stop_event, abort_event, calibration),
+                )
+                cam_proc.start()
+                camera_processes[idx] = cam_proc
+                offline_since[idx] = None
+                launched_this_pass = True
+                print(f"Multicam: Started camera {name}")
+
+            except Exception as e:
+                print(f"Multicam: error starting camera {name}:", e)
+
+        # TTL input, not implemented (see the top of the file): check its process and restart it
+        # if RECORDING_TTL:
+        #     if p_TTL is not None and p_TTL.is_alive():
+        #         continue
+        #     try:
+        #         p_TTL = Process(target=ttl.run, args=(...))
+        #         print("TTL logging restarted")
+        #     except Exception as e:
+        #         print(type(e), e)
+        #         print("Cannot restart TTL logging")
+        _ = stop_event.wait(SUPERVISOR_PASS)
+
+    print("Multicam attempting to shut down nicely")
+
+    timeout = 600  # seconds for the cameras to finish or give up their transfers (a transfer retries for
+                   # TRANSFER_RETRY_WINDOW on a failing drive) before they are killed. If on-the-fly
+                   # transcoding is revived, allow about half the slice duration on top.
+    running = sum(1 for process in camera_processes if process is not None and process.is_alive())
+    print(f"Waiting for {running} camera process(es) to terminate...")
+    print("*" * 60)
+    print("SUMMARY: each camera's clips against its rate, as the cameras finish")
+    for _ in range(int(timeout / 0.1)):
+        all_cameras_terminated = all(
+            process is None or not process.is_alive() for process in camera_processes
+        )
+        # TTL_terminated = p_TTL is None or not p_TTL.is_alive()  # TTL input, not implemented
+        if all_cameras_terminated:
+            break
+        time.sleep(0.1)  # wait a bit before trying again
+    else:
+        print("Multicam: Timed out waiting for child processes to terminate, killing")
+        # in case termination fails, kill
+        for process, camera_config in zip(camera_processes, config.cameras):
+            if process is None or not process.is_alive():
+                continue
+            name = camera_name(config.subject_prefix, camera_config.subjID, camera_config.view)
+            print(f"Camera {name} failed to terminate, killing process")
+            process.kill()
+        # TTL input, not implemented (see the top of the file)
+        # if p_TTL is not None:
+        #     print("TTL logging failed to terminate, killing process")
+        #     p_TTL.kill()
+
+    print("ratrixcam multi: shutdown complete")
+
+
+def main():
+    stop_event = multiprocessing.Event()
+
+    def stop():
+        # Thread is needed to prevent dead lock with stop_event.wait
+        Thread(target=stop_event.set).start()
+
+    def int_handler(_sig: int, _frame: FrameType | None):
+        print(
+            "Received signal to terminate, shutting down gracefully.\nTo force exit, press Ctrl+C again."
+        )
+        stop()
+        _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+    _ = signal.signal(signal.SIGINT, int_handler)
+    _ = signal.signal(signal.SIGTERM, lambda sig, frame: stop())
+
+    parser = argparse.ArgumentParser(
+        description="ratrixcam multi-camera supervisor", add_help=False
+    )
+    _ = parser.add_argument("-c", "--config", type=str, required=True)
+    args = vars(parser.parse_args())
+
+    print("Accessing settings file...")  # get settings from the json file
+    config = load_settings(args["config"])  # pyright: ignore[reportAny]  # argparse hands back Any
+    if config is None:
+        return
+
+    run(config, stop_event)
+
+
+if __name__ == "__main__":
+    main()

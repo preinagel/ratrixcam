@@ -5,3 +5,17 @@ __pycache__
 status
 temp
 LocalConfig.json
+
+# this machine's camera config and compiled launcher scripts; the editor writes the config,
+# cam_start.applescript is the launcher's source
+/config.json
+*.scpt
+
+# pytest
+.pytest_cache/
+
+# GUI worktree sample data: a real temp folder, committed except the clips
+!gui/sample_data/temp/
+!gui/sample_data/temp/status/
+gui/sample_data/**/*.mp4
+
