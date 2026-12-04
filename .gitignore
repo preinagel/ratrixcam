@@ -19,3 +19,5 @@ LocalConfig.json
 !gui/sample_data/temp/status/
 gui/sample_data/**/*.mp4
 
+CLAUDE.md
+.claude
