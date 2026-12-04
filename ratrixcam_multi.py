@@ -175,6 +175,8 @@ def run(config: Config, stop_event: Event, abort_event: Event | None = None, cal
                    # transcoding is revived, allow about half the slice duration on top.
     running = sum(1 for process in camera_processes if process is not None and process.is_alive())
     print(f"Waiting for {running} camera process(es) to terminate...")
+    print("*" * 60)
+    print("SUMMARY: each camera's clips against its rate, as the cameras finish")
     for _ in range(int(timeout / 0.1)):
         all_cameras_terminated = all(
             process is None or not process.is_alive() for process in camera_processes

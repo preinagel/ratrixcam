@@ -433,22 +433,26 @@ def read_camera_inventory() -> list[CameraInventoryEntry] | None:
     return camera_inventory(system_report("SPUSBDataType") or "", camera_text)
 
 
+INVENTORY_NOTE = (
+    "The index is the sort order of the cameras' Unique IDs, which is how OpenCV numbered them on the rigs tested; "
+    + "it is expected, not guaranteed: confirm it once per rig (cover one lens and see which index goes dark)."
+)  # printed by the inventory program, not at launch
+
+
 def inventory_lines(entries: list[CameraInventoryEntry]) -> list[str]:
-    """The inventory as lines for the terminal: one per camera, then the clause on the index.
-    A camera of an unknown model is listed like any other."""
+    """The inventory as lines for the terminal: a header and one row per camera, each row
+    the expected index, USB location, vendor and product ids, serial number, name and
+    "tested" for a model in TESTED_MODELS. A camera of an unknown model is listed like any
+    other. The note on the index (INVENTORY_NOTE) is left to the inventory program."""
     lines = [f"Cameras the system reports: {len(entries)}"]
     if not entries:
-        return lines + ["  none; if cameras are plugged in, check the cables, the hub's power and the terminal's camera permission"]
-    lines.append(f"  {'expected index':>14}  {'USB location':<12}  {'vendor:product':<15}  {'serial':<12}  name")
+        return lines + ["  none; if cameras are plugged in, check the cables, the hub's power and the camera permission"]
+    lines.append(f"  {'index':>5}  {'USB location':<12}  {'vendor:product':<15}  {'serial':<12}  name")
     for e in entries:
         location = f"0x{e.location:08x}" if e.location is not None else "not USB"
         ids = f"0x{e.vendor:04x}:0x{e.product:04x}" if e.vendor is not None and e.product is not None else "-"
-        tested = f"  (tested with ratrixcam: {e.tested})" if e.tested else ""
-        lines.append(f"  {e.expected_index:>14}  {location:<12}  {ids:<15}  {(e.serial or '-')[:12]:<12}  {e.usb_name or e.name}{tested}")
-    lines.append(
-        "  The expected index is the sort order of the cameras' Unique IDs, which is how OpenCV numbered them on the rigs tested; "
-        + "it is expected, not guaranteed: confirm it once per rig (cover one lens and see which index goes dark)"
-    )
+        tested = "  tested" if e.tested else ""
+        lines.append(f"  {e.expected_index:>5}  {location:<12}  {ids:<15}  {(e.serial or '-')[:12]:<12}  {e.usb_name or e.name}{tested}")
     return lines
 
 

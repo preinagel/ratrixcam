@@ -66,7 +66,7 @@ def gave_up(captured: str) -> list[tuple[int, str]]:
     """(tries, reason) from each 'left in temp' warning line."""
     return [
         (int(m.group(1)), m.group(2))
-        for m in re.finditer(r"WARNING: c\.mp4 left in temp; gave up after (\d+) tr(?:y|ies) \((.*)\)", captured)
+        for m in re.finditer(r"WARNING: c\.mp4 left in temp after (\d+) tr(?:y|ies): (.*)", captured)
     ]
 
 
@@ -112,6 +112,19 @@ def test_missing_save_root_creates_nothing(clip: Clip, capsys: pytest.CaptureFix
     assert Path(clip.temp_file).read_bytes() == CLIP
     assert not os.path.exists(clip.save_root)
     assert gave_up(capsys.readouterr().out) == [(1, "save folder not found")]
+
+
+def test_a_stranded_clip_names_its_frame_time_file_which_gives_up_in_silence(clip: Clip, capsys: pytest.CaptureFixture[str]):
+    """The clip and its frame-time file travel in separate processes; when both are left in
+    temp the terminal gets one line, the clip's, naming both."""
+    times = Path(clip.temp_file).with_name("c_frames.csv")
+    _ = times.write_text("frame,arrived,waited_s,worked_s,kind\n")
+    os.rmdir(clip.save_root)
+    assert server.move_file(str(times), str(Path(clip.out_file).with_name("c_frames.csv")), clip.save_root, pause=0, retry_window=0) is False
+    assert capsys.readouterr().out == ""  # the frame-time file's own transfer says nothing
+    assert server.move_file(*clip, pause=0, retry_window=0) is False
+    assert "WARNING: c.mp4 and its frame-time file left in temp after 1 try: save folder not found\n" == capsys.readouterr().out
+    assert times.exists() and Path(clip.temp_file).exists()
 
 
 def test_save_root_vanishing_after_the_check_is_not_rebuilt(clip: Clip, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):

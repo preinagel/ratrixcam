@@ -6,7 +6,15 @@ import subprocess
 import pytest
 
 import ratrixcam_inventory
-from ratrixcam_utils import DEVICE_COUNT_TIMEOUT, CameraInventoryEntry, camera_inventory, inventory_lines, read_camera_inventory, report_blocks
+from ratrixcam_utils import (
+    DEVICE_COUNT_TIMEOUT,
+    INVENTORY_NOTE,
+    CameraInventoryEntry,
+    camera_inventory,
+    inventory_lines,
+    read_camera_inventory,
+    report_blocks,
+)
 
 # Reports in the format system_profiler prints: one camera of each tested kind (two share
 # every id but the USB name), a webcam, a hub, and a built-in camera that is not on USB.
@@ -111,16 +119,18 @@ def test_tested_models_are_marked_by_ids_and_usb_name_and_others_are_listed_unma
     assert camera_inventory("", "") == []
 
 
-def test_the_lines_carry_one_row_per_camera_the_tested_mark_and_the_clause_on_the_index():
+def test_the_lines_carry_a_header_and_one_row_per_camera_with_the_tested_mark_and_nothing_else():
     lines = inventory_lines(camera_inventory(USB, CAMERAS))
     assert lines[0] == "Cameras the system reports: 5"
-    rows = lines[2:-1]
-    assert len(rows) == 5
-    assert any("0x01141000" in r and "0x0c45:0x6369" in r and "(tested with ratrixcam:" in r for r in rows)
+    assert lines[1].split() == ["index", "USB", "location", "vendor:product", "serial", "name"]
+    rows = lines[2:]
+    assert len(rows) == 5  # no note after the rows: the launch log stays short
+    assert any("0x01141000" in r and "0x0c45:0x6369" in r and r.endswith("USB 2.0 Camera  tested") for r in rows)
     assert any("not USB" in r and "FaceTime HD Camera" in r and "tested" not in r for r in rows)
     assert any("C920 Pro Webcam" in r and "tested" not in r for r in rows)
-    assert "expected, not guaranteed" in lines[-1] and "once per rig" in lines[-1]
+    assert all(len(r) <= 100 for r in lines)
     assert "none; if cameras are plugged in" in inventory_lines([])[1]
+    assert "expected, not guaranteed" in INVENTORY_NOTE and "once per rig" in INVENTORY_NOTE
 
 
 def test_the_inventory_is_read_from_both_reports_and_is_none_only_without_the_camera_report(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
@@ -147,6 +157,6 @@ def test_the_entry_point_prints_the_inventory_and_opens_no_camera(monkeypatch: p
     monkeypatch.setattr(ratrixcam_inventory, "read_camera_inventory", lambda: camera_inventory(USB, CAMERAS))
     assert ratrixcam_inventory.main() == 0
     out = capsys.readouterr().out
-    assert out.startswith("Cameras the system reports: 5") and "once per rig" in out
+    assert out.startswith("Cameras the system reports: 5") and out.rstrip().endswith(INVENTORY_NOTE)  # the note only here
     monkeypatch.setattr(ratrixcam_inventory, "read_camera_inventory", lambda: None)
     assert ratrixcam_inventory.main() == 1

@@ -555,6 +555,7 @@ def main():
         calibration = load_calibration(calibration_file)
         if calibration is None:
             return
+        print(f"Calibration of {calibration.calibrated} loaded from {os.path.basename(calibration_file)}")
     else:
         print(f"No calibration file at {calibration_file}: each camera's frame rate is measured at launch instead")
     if not cameras_are_distinct(config):

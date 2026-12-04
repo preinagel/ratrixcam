@@ -324,10 +324,10 @@ class RunMetadata:
             listed = [clip for clip in clips if clip.name in rows]
             transferred = self._re_request(listed, rows)
             deleted, kept = self._triage_unlisted([clip for clip in clips if clip.name not in rows], all_read)
-            print(
-                f"Clips found in temp: {len(clips)}; {transferred} transferred, {len(listed) - transferred} not transferred "
-                + f"(they travel with their folder into the run metadata folder); without a manifest row: {deleted} deleted, {kept} kept"
-            )
+            print(f"Clips found in temp: {len(clips)}; {transferred} transferred")
+            if len(listed) - transferred:
+                print(f"{len(listed) - transferred} clip(s) not transferred stay in the run metadata folder")
+            print(f"Clips without a manifest row: {deleted} deleted, {kept} kept")
             self._rename_complete_partial_copies(rows, {clip.name for clip in clips})
             if sidecars:
                 self._settle_sidecars(sidecars, rows, all_read)
@@ -365,10 +365,10 @@ class RunMetadata:
             except OSError as e:
                 kept += 1
                 print(f"WARNING: {f.name} has no clip with a manifest row; could not be deleted ({e.strerror or e})")
-        print(
-            f"Frame-time files found in temp: {len(sidecars)}; {transferred} transferred, {len(destinations) - transferred} not transferred; "
-            + f"without a listed clip: {deleted} deleted, {kept} kept"
-        )
+        print(f"Frame-time files found in temp: {len(sidecars)}; {transferred} transferred")
+        if len(destinations) - transferred:
+            print(f"{len(destinations) - transferred} frame-time file(s) not transferred stay in the run metadata folder")
+        print(f"Frame-time files without a listed clip: {deleted} deleted, {kept} kept")
 
     def _re_request(self, listed: list[Path], rows: dict[str, str]) -> int:
         """Re-request the transfer of each listed file, one at a time, through the same function

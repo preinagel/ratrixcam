@@ -96,7 +96,7 @@ CALIBRATED = Calibration(
 def test_the_loop_cuts_clips_by_the_clock_and_stamps_each_frame_with_its_arrival(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     config, writers = run_server(monkeypatch, tmp_path, frames=270)  # 150 in the warm-up, then 2.4 s: three clips
     out = capsys.readouterr().out
-    assert "records at" in out and "from the launch measurement, uncalibrated" in out
+    assert "records at" in out and "fps, measured at launch" in out
     assert 2 <= len(writers) <= 3
     assert all(48 < w.fps < 52 and w.size == (64, 48) for w in writers)  # labelled with the measured rate, not the requested 30
     assert 45 <= writers[0].frames <= 55  # a 1-s clip at 50 fps
@@ -127,7 +127,8 @@ def test_a_calibrated_camera_records_at_its_calibration_rate(monkeypatch: pytest
     )
     calibration = Calibration(calibrated="2026-11-19 10:00:00", code_version="x", config_file="cfg.json", cameras=[entry])
     _, writers = run_server(monkeypatch, tmp_path, frames=190, calibration=calibration)
-    assert "records at 49.950 fps (uncertainty 0.002) from the calibration of 2026-11-19 10:00:00" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Cam_server: camera subj001_cam1 records at 49.950 fps\n" in out and "measured at launch" not in out
     assert writers and all(w.fps == 49.95 for w in writers)
 
 
@@ -172,7 +173,7 @@ def test_a_freeze_is_filled_as_it_goes_and_the_boundary_inside_it_closes_the_cli
     # hands out a small backlog from the warm-up without waiting, so the arrived part can run a little over)
     assert kinds[-1] in ("blank", "duplicate")  # the clip ended inside the silence
     assert all(r["kind"] == "frame" for r in clips[1][:5])  # the next clip starts at the resumed frame, no filler before it
-    assert f"delivered {arrived} frames in a 1.0-s clip" in out  # the watch counts arrived frames, not written ones
+    assert f"delivered {arrived} frames in 1.0 s" in out  # the watch counts arrived frames, not written ones
     assert writers[0].frames == len(frozen)
 
 
@@ -191,7 +192,7 @@ def test_single_losses_are_not_filled_and_the_clip_stays_short(monkeypatch: pyte
     first = sidecars(config)[0]
     assert all(r["kind"] == "frame" for r in first)
     assert 46 <= len(first) <= 49
-    assert f"delivered {len(first)} frames in a 1.0-s clip" in capsys.readouterr().out
+    assert f"delivered {len(first)} frames in 1.0 s" in capsys.readouterr().out
 
 
 def test_a_camera_without_an_entry_is_said_and_measured_instead(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
@@ -199,7 +200,7 @@ def test_a_camera_without_an_entry_is_said_and_measured_instead(monkeypatch: pyt
     _, writers = run_server(monkeypatch, tmp_path, frames=190, calibration=calibration)
     out = capsys.readouterr().out
     assert "WARNING: camera subj001_cam1 has no calibration for 640x480 at 30 fps under this name" in out
-    assert "from the launch measurement, uncalibrated" in out
+    assert "fps, measured at launch" in out
     assert writers and all(48 < w.fps < 52 for w in writers)
 
 

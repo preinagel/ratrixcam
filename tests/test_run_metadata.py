@@ -477,7 +477,8 @@ def test_a_stranded_clip_with_a_manifest_row_is_transferred_at_cleanup(tmp_path,
     assert not temp.exists()  # the clip left, its folder was emptied and removed, so was temp
     out = capsys.readouterr().out
     assert f"Re-requesting the transfer of {CLIP}\n{CLIP} transferred\n" in out
-    assert "Clips found in temp: 1; 1 transferred, 0 not transferred (they travel with their folder into the run metadata folder); without a manifest row: 0 deleted, 0 kept" in out
+    assert "Clips found in temp: 1; 1 transferred\nClips without a manifest row: 0 deleted, 0 kept\n" in out
+    assert "not transferred" not in out  # the line about clips staying in the run metadata folder appears only when some do
     assert "WARNING" not in out
 
 
@@ -519,7 +520,7 @@ def test_a_stranded_clip_takes_its_frame_time_file_with_it(tmp_path, capsys):
     assert not temp.exists()
     out = capsys.readouterr().out
     assert f"Re-requesting the transfer of {SIDECAR}\n{SIDECAR} transferred\n" in out
-    assert "Frame-time files found in temp: 1; 1 transferred, 0 not transferred; without a listed clip: 0 deleted, 0 kept" in out
+    assert "Frame-time files found in temp: 1; 1 transferred\nFrame-time files without a listed clip: 0 deleted, 0 kept\n" in out
     assert "WARNING" not in out
 
 
@@ -546,7 +547,7 @@ def test_a_frame_time_file_of_a_deleted_rowless_clip_is_deleted_too(tmp_path, ca
     assert not clip.exists() and not temp.exists()
     out = capsys.readouterr().out
     assert f"WARNING: {SIDECAR} has no clip with a manifest row; deleted" in out
-    assert "Frame-time files found in temp: 1; 0 transferred, 0 not transferred; without a listed clip: 1 deleted, 0 kept" in out
+    assert "Frame-time files found in temp: 1; 0 transferred\nFrame-time files without a listed clip: 1 deleted, 0 kept\n" in out
 
 
 def test_a_frame_time_file_of_a_kept_rowless_clip_travels_with_it(tmp_path, capsys):
@@ -558,7 +559,7 @@ def test_a_frame_time_file_of_a_kept_rowless_clip_travels_with_it(tmp_path, caps
     assert (folder / CLIP).exists() and (folder / SIDECAR).exists()
     out = capsys.readouterr().out
     assert "WARNING: folder Test_subj001_cam1 with 2 file(s) moved into the run metadata folder" in out
-    assert "Frame-time files found in temp: 1; 0 transferred, 0 not transferred; without a listed clip: 0 deleted, 0 kept" in out
+    assert "Frame-time files found in temp: 1; 0 transferred\nFrame-time files without a listed clip: 0 deleted, 0 kept\n" in out
 
 
 @pytest.mark.usefixtures("no_transfer_waiting")
@@ -571,8 +572,8 @@ def test_a_clip_whose_re_request_fails_travels_with_its_folder(tmp_path, capsys)
     assert (run.run_dir / "Test_subj001_cam1" / CLIP).exists()
     assert not temp.exists()
     out = capsys.readouterr().out
-    assert f"Re-requesting the transfer of {CLIP}\nWARNING: {CLIP} left in temp; gave up after 1 try (destination unavailable: " in out
-    assert "Clips found in temp: 1; 0 transferred, 1 not transferred" in out
+    assert f"Re-requesting the transfer of {CLIP}\nWARNING: {CLIP} left in temp after 1 try: destination unavailable: " in out
+    assert "Clips found in temp: 1; 0 transferred\n1 clip(s) not transferred stay in the run metadata folder\n" in out
     assert "WARNING: folder Test_subj001_cam1 with 1 file(s) moved into the run metadata folder" in out
 
 
@@ -610,7 +611,7 @@ def test_re_requests_stop_when_the_drive_runs_short_of_space_mid_pass(tmp_path, 
     assert f"{CLIP} transferred" in out
     assert "WARNING: 1 clip(s) not re-requested: destination short of space" in out
     assert f"Re-requesting the transfer of {second.name}" not in out
-    assert "Clips found in temp: 2; 1 transferred, 1 not transferred" in out
+    assert "Clips found in temp: 2; 1 transferred\n1 clip(s) not transferred stay in the run metadata folder\n" in out
 
 
 def test_the_metadata_folder_move_flushes_every_file_and_folder(tmp_path, monkeypatch):
@@ -764,6 +765,6 @@ def test_a_superseded_temp_copy_counts_as_not_transferred_and_travels_with_its_f
     run.collect_at_shutdown()
 
     out = capsys.readouterr().out
-    assert "Clips found in temp: 1; 0 transferred, 1 not transferred" in out
+    assert "Clips found in temp: 1; 0 transferred\n1 clip(s) not transferred stay in the run metadata folder\n" in out
     assert f"{CLIP} transferred" not in out
     assert (run.run_dir / "Test_subj001_cam1" / "subj001_cam1_20260102_03-04-05_superseded.mp4").exists()

@@ -19,7 +19,7 @@ from cv2.typing import MatLike
 from pydantic import BaseModel
 
 from ratrixcam_manifest import ManifestMetadata
-from ratrixcam_naming import camera_name, clip_filename, frame_times_filename, still_path
+from ratrixcam_naming import FRAME_TIMES_SUFFIX, camera_name, clip_filename, frame_times_filename, still_path
 from ratrixcam_utils import (
     CAMERA_LAUNCH_PAUSE,
     Calibration,
@@ -57,7 +57,9 @@ def move_file(
     for TRANSFER_RETRY_WINDOW seconds; after that the clip is left in temp with one WARNING
     naming it, and the shutdown cleanup finds such clips by listing temp and re-requests them
     through this same function with its own pause and retry_window (those clips were closed
-    long ago, and the drive was checked just before). Nothing is created unless save_root
+    long ago, and the drive was checked just before). The clip's frame-time file travels
+    through the same function in its own process; when it is left in temp the clip's WARNING
+    names it and its own gives no line. Nothing is created unless save_root
     exists, so a vanished mount point never gets a folder of the same name on the system disk.
     Returns:
         True if the clip was moved
@@ -90,7 +92,10 @@ def move_file(
                     os.remove(out_file + PARTIAL_SUFFIX)  # no partial copies at the destination
             except OSError:
                 pass
-            print(f"WARNING: {name} left in temp; gave up after {tries} {'try' if tries == 1 else 'tries'} ({problem})")
+            if name.endswith(FRAME_TIMES_SUFFIX):
+                return False  # the clip's own warning names its frame-time file
+            with_times = " and its frame-time file" if os.path.isfile(os.path.join(os.path.dirname(temp_file), frame_times_filename(name))) else ""
+            print(f"WARNING: {name}{with_times} left in temp after {tries} {'try' if tries == 1 else 'tries'}: {problem}")
             return False
         time.sleep(TRANSFER_RETRY_DELAY)
 
@@ -325,12 +330,8 @@ class RateWatch:
             return None
         self.departed = departed
         if departed:
-            how = f"{short:.0f} short of" if short > 0 else f"{-short:.0f} more than"
-            return (
-                f"WARNING: camera {self.name} delivered {frames} frames in a {seconds:.1f}-s clip, {how} the "
-                + f"{expected:.0f} expected at {self.rate.fps:.2f} fps"
-            )
-        return f"camera {self.name} delivers {self.rate.fps:.2f} fps again"
+            return f"WARNING: {self.name} delivered {frames} frames in {seconds:.1f} s, vs. {expected:.0f} expected at {self.rate.fps:.2f} fps"
+        return f"{self.name} delivers {self.rate.fps:.2f} fps again"
 
     def summary(self) -> str:
         """One line for the shutdown: how many of the compared clips held the camera's rate."""
@@ -341,7 +342,7 @@ class RateWatch:
             return f"camera {self.name}: all {self.clips} clips at its {rate}"
         parts = [f"camera {self.name}: {self.short_clips} of {self.clips} clips short of its {rate}"]
         if self.short_clips:
-            parts.append(f"{self.frames_short} frames in all, worst {self.worst}")
+            parts.append(f"{self.frames_short} frames in all, largest shortfall {self.worst}")
         if self.over_clips:
             parts.append(f"{self.over_clips} clip(s) over")
         return ", ".join(parts)
@@ -659,13 +660,6 @@ def run(
         print(f"Cam_server: Camera {params.name} delivered {frames} frame(s) in its warm-up, no rate to record at; closing it")
         capture.release()
         return
-    # the driver's own report is kept on record only when it disagrees with the measurement:
-    # a long record of silence is the case for trusting it one day
-    if (round(measured.reported_fps), measured.reported_width, measured.reported_height) != (measured.fps, measured.width, measured.height):
-        print(
-            f"Cam_server: the driver reports {measured.reported_fps:g} fps at {measured.reported_width}x{measured.reported_height} "
-            + f"for camera {params.name}, not what it delivers"
-        )
     fps = params.fps if abs(measured.fps - params.fps) <= FPS_TOLERANCE else measured.fps
     if (fps, measured.width, measured.height) != (params.fps, params.width, params.height):
         # nothing is said when the camera delivers what was asked
@@ -684,13 +678,11 @@ def run(
     if calibration is not None and entry is not None:
         rate = Rate(entry.rate, entry.uncertainty, f"the calibration of {calibration.calibrated}")
         if abs(measured.rate - entry.rate) > 3 * (measured.uncertainty + entry.uncertainty):
-            print(
-                f"WARNING: camera {params.name} measures {measured.rate:.2f} fps at launch, not the {entry.rate:.2f} fps of its "
-                + "calibration; the calibration is used and every clip is compared with it"
-            )
+            print(f"WARNING: camera {params.name} measured {measured.rate:.2f} fps at launch; its calibration, {entry.rate:.2f} fps, is used")
+        print(f"Cam_server: camera {params.name} records at {rate.fps:.3f} fps")
     else:
         rate = Rate(measured.rate, measured.uncertainty, "the launch measurement, uncalibrated")
-    print(f"Cam_server: camera {params.name} records at {rate.fps:.3f} fps (uncertainty {rate.uncertainty:.3f}) from {rate.source}")
+        print(f"Cam_server: camera {params.name} records at {rate.fps:.2f} fps, measured at launch")
     params = params.model_copy(update={"fps": fps, "width": measured.width, "height": measured.height})
     rate_watch = RateWatch(params.name, rate, rig_settled_at(time.time(), device_id, len(config.cameras), config.time_slice))
 
