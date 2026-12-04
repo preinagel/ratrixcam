@@ -3,9 +3,9 @@ import os
 import re
 import shutil
 import subprocess
-from typing import ClassVar, Literal, NamedTuple
+from typing import Annotated, ClassVar, Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ratrixcam_naming import camera_name, still_path
 
@@ -38,7 +38,7 @@ class Config(BaseModel):
     default_height: int
     default_cam_exposure: float  # read but unused on macOS (GitHub #51); still required in every config
     time_slice: int
-    preview_interval: int
+    preview_interval: Annotated[int, Field(ge=1)]  # seconds between a camera's stills; the still-write check divides by it
     save_path: str  # final destination folder for video files
     temp_path: str  # temporary folder for video files while streaming
 

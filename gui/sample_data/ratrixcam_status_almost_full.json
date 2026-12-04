@@ -15,7 +15,7 @@
     "seconds_until_full": 27300
   },
   "temp_drive": {
-    "path": "/Users/rat_hub_01/Desktop/ratrixcam_test_20261009/temp/",
+    "path": "/Users/username/Desktop/ratrixcam_test_20261009/temp/",
     "found": true,
     "total_bytes": 1000000000000,
     "used_bytes": 400000000000,

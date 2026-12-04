@@ -1,6 +1,6 @@
 {
-  "save_path": "/Users/rat_hub_01/Desktop/ratrixcam_test_20261009/save/",
-  "temp_path": "/Users/rat_hub_01/Desktop/ratrixcam_test_20261009/temp/",
+  "save_path": "/Users/username/Desktop/ratrixcam_test_20261009/save/",
+  "temp_path": "/Users/username/Desktop/ratrixcam_test_20261009/temp/",
   "study_label": "Test",
   "subject_prefix": "rat",
   "default_crf": 25,

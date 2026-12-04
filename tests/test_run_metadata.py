@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 
 import pytest
+from pydantic import ValidationError
 
 from helpers import VIDEOPROC_DIR
 
@@ -48,6 +49,18 @@ def make_config(tmp_path: Path) -> tuple[Config, Path]:
     config_path = tmp_path / "camera_config_in_use.json"
     _ = config_path.write_text(json.dumps(data, indent=2))
     return Config.model_validate(data), config_path
+
+
+def test_a_preview_interval_below_one_is_refused_by_the_config_model(tmp_path: Path):
+    """The still-write check divides by preview_interval, so the model (which the config
+    editor validates through as well) refuses 0 and below."""
+    config, _ = make_config(tmp_path)
+    data = config.model_dump()
+    assert Config.model_validate({**data, "preview_interval": 1}).preview_interval == 1
+    for bad in (0, -1):
+        with pytest.raises(ValidationError) as caught:
+            _ = Config.model_validate({**data, "preview_interval": bad})
+        assert "preview_interval" in str(caught.value)
 
 
 # ----------------------------------------------------------------- ratrixcam side
