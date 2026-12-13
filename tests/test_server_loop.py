@@ -199,7 +199,7 @@ def test_a_camera_without_an_entry_is_said_and_measured_instead(monkeypatch: pyt
     calibration = Calibration(calibrated="2026-11-19 10:00:00", code_version="x", config_file="cfg.json", cameras=[])
     _, writers = run_server(monkeypatch, tmp_path, frames=190, calibration=calibration)
     out = capsys.readouterr().out
-    assert "WARNING: camera subj001_cam1 has no calibration for 640x480 at 30 fps under this name" in out
+    assert "WARNING: camera subj001_cam1 has no calibration for 640x480 at 30 fps" in out
     assert "fps, measured at launch" in out
     assert writers and all(48 < w.fps < 52 for w in writers)
 

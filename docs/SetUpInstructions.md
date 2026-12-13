@@ -2,7 +2,7 @@
 Instructions for setting up an 8-camera instance for deployment in an animal housing environment. 
 
 ## Parts List for 8 Camera System
-# Electronics
+### Electronics
 - [ ]  Mac Mini (M2 or higher), with power cord
 - [ ]  Audio cable (for grounding)
 - [ ]  Bluetooth Keyboard/Mouse
@@ -14,7 +14,7 @@ Instructions for setting up an 8-camera instance for deployment in an animal hou
 - [ ]  4-8 IR illuminators; mounting hardware if needed 
 - [ ]  1 grounded plug strip with >=12 outlets, some widely spaced
 
-# Camera Accessories
+### Camera Accessories
 - [ ]  Optional: wide-angle lenses if needed (M12 mount) 
 - [ ]  Optional: close-up lenses if needed (M12 mount) 
 - [ ]  8 IR-pass filters (Plexiglas IR Grade 3143, cut into ~2” squares)
@@ -50,39 +50,62 @@ Instructions for setting up an 8-camera instance for deployment in an animal hou
 ## Step 2. Prepare the Mac 
 1. Set up a Mac Mini with desired user name and password
 2. Connect to a network, download these programs, and install:
-   - [ ]  Visual Studio (from https://visualstudio.microsoft.com/downloads/)
-   - [ ]  Python (from https://www.python.org/downloads/)
+   - [ ]  Python 3.12 or later (from https://www.python.org/downloads/) 
    - [ ]  GitHub desktop  (from https://desktop.github.com/download/)
 3. Launch GitHub Desktop app and log in  
-4. Use the `Clone Repository` menu option to clone **preinagel/ratrixcam** main branch to the desktop.  
+4. Use the `Clone Repository` menu option to clone **preinagel/ratrixcam** main branch to the desktop. (If you install it somewhere else, replace the path `~/Desktop/ratrixcam/` with your path in the terminal commands below) 
 5. Give the terminal Full Disk Access permission:
     - [ ]  In System Settings - Privacy & Security - Full Disk Access, click add (+)
     - [ ]  Provide password when prompted, select Terminal from the applications list and ‘open’
-6. Open a Terminal window and type the following commands (expect some text to scroll by indicating successful installation of each item. If you get error messages read them.)
+6. Python setup
+   Open a Terminal window and type the following commands (expect some text to scroll by indicating successful installation of each item. If you get error messages read them.)
    ```
-   > pip3 install –upgrade pip
-   > pip3 install pillow
-   > pip3 install opencv-python
-   > python3
+   pip3 install --upgrade pip
+   pip3 install pydantic
+   pip3 install opencv-python
+   python3
    ```
    (that should launch python within the terminal; then type:)
    ```
-      >>> import cv2
-      >>> cv2.version
+   import cv2
+   cv2.__version__
    ```
    (if a version number is displayed, you’re good)
-   Close the terminal window
-7. Turn wireless off/put in Airplane Mode/disconnect Ethernet
-8. Label computer box with its machine name and MAC address.
-9.  Connect the powered USB hubs into thunderbolt ports, connect the hubs to power sources, power on the ports you plan to use.
-10. Connect a USB camera to each of 4 ports on each hub. (Disconnect or disable any other webcam or built-in camera, if applicable.)
+   
+   Type `exit()` in the terminal window to stop Python
+
+7. Set up virtual temp drive
+   - [ ] Open Disk Utility (`Applications/Utilities/Disk Utility`)
+   - [ ] Select `File` -> `New Image` -> `Blank Image`
+   - [ ] Name the volume `temp`, select location as you please 
+   - [ ] Set size, 50 GB recommended (Tip: leave at least 10%-15% of drive free)
+   - [ ] In the terminal type `df -h /Volumes/temp` to verify
+   - [ ] Turn off spotlight indexing for the temp volume: `System Settings, Siri & Spotlight, Spotlight Privacy`, click `+` to add the temp drive
+   - [ ] In the terminal type `mdutil -s /Volumes/temp` to verify
+8. **CRUCIAL**!! Turn off everything known to interrupt cameras:
+    - [ ] Turn wireless off and/or put in Airplane Mode
+    - [ ] Disconnect Ethernet cable (Tip: keep cable connected to mac; unplug cable at router/wall end, leave there and label it)
+    - [ ] If security software must be installed, set it to suspend scans
+    - [ ] Turn off all automatic updates: `System Settings, General, Software Update, Automatic Updates`, including "Install Security Responses and system files". Also turn off the App Store's automatic updates.
+    - [ ] Set Mac, display and hard disks to never sleep in `Settings, Energy` or `Settings, Energy Saver` and `Settings, Lock Screen`. To check, open a terminal and type `pmset -g`. It should show `disksleep 0`, `sleep 0`, `displaysleep 0`, and `lowpowermode 0`.
+    - [ ] If the monitor has its own sleep mode, disable it
+    - [ ] Make sure spotlight indexing is off on both the temp and the data drive. To check, open a terminal and type
+      ```
+      mdutil -s /Volumes/temp
+      mdutil -s /Volumes/data
+      ```
+      Note that each physical SSD drive may need to have Spotlight turned off separately
+
+9.  Label computer box with its machine name and MAC address.
+10. Connect the powered USB hubs into thunderbolt ports, connect the hubs to power sources, power on the ports you plan to use.
+11. Connect a USB camera to each of 4 ports on each hub. Disconnect or disable any other webcam or built-in camera.
 
 ## Step 3. Configure and test cameras
 You will need a silver or white sharpie  
-1.  [copy or move instructions to launch config editor & make a demo config file from the user manual] for setup purposes use subj000 and call the views cam1, cam2... cam8 
-2. [Instructions to launch cameras copy from user manual]
+1.  EDIT HERE [copy or move instructions to launch config editor & make a demo config file from the user manual] for setup purposes use subj000 and call the views cam1, cam2... cam8 
+2. EDIT HERE [Instructions to launch cameras copy from user manual]
 3. Camera IDs are assigned to USB ports, not the cameras themselves. Identify which ID is associated with each USB port in this configuration:
-   - [ ] Use display to determine which camera is "view 1"; label its USB port 
+   - [ ] Use display to determine which camera is "cam1"; label its USB port 1
    - [ ] Repeat for all 8 views 
    - [ ] Determine which thunderbolt port on the mac serves 1-4 vs. 5-8; label the ports, the USB hubs, and the Mac-end of the USB hubs' cables with this information.
  
@@ -121,6 +144,31 @@ Once cameras are prepared and Mac is set up, bring to the location you want to d
     - [ ]  Put hoods with IR-pass filters on cameras, confirm image is good in the dark
     - [ ]  Use white sharpie to label camera cases and hoods with their camera IDs when known
 9.  Secure all cables with zip ties to minimize loose wires and prevent accidental disconnections
+
+## Step 5. Calibrate camera frame rate
+The actual frame rates of cameras differ significantly from nominal frame rates. The frame rates of the cameras must be calibrated for Ratrixcam to save video files that run true to time, as well as detect and fill in any frame drops. This calibration must be done with the fields of view and lighting conditions under which you will record. 
+
+*Wait at least one minute after the last time the cameras were stopped.* Then, in a terminal, type
+   ```
+   cd ~/Desktop/ratrixcam && python3 ratrixcam_calibrate.py -c ~/Desktop/camera_config.json 
+   ```
+
+(Edit the first path if ratrixcam is not installed at ~/Desktop/ratrixcam, or the second one if the camera config file is saved to a different path or  filename from ~/Desktop/camera_config.json)
+
+- For a rig with 8 cameras this calibration takes about 45 minutes. 
+- It will save a file in the same folder as the config file with the same name appended with 'fps_calibration'. 
+- This file is required for the cameras to run in calibrated mode, and will be saved with metadata of every camera run.
+- If you are not seeing any WARNINGs in the terminal log stating that a clip's frame count departed from the calibrated rate, your calibration file is still good. (If you do see WARNINGS, stale calibration is not necessarily the culprit).
+- You must recalibrate whenever you
+  - replace/change a camera
+  - move a camera to a different port
+  - change the name of the config file
+  - change number of cameras
+  - change any camera's resolution or frame rate
+  - see a warning at launch time that the rig or camera is uncalibrated 
+
+
+You are now ready to record!
 
 ## For operating instructions see the Camera User Manual
 

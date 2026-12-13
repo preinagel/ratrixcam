@@ -48,7 +48,7 @@ SHIPPED_OPTIONS: dict[str, list[object]] = {
     "view": ["view1"],
     "time_slice": [60, 600],
     "save_path": ["/Volumes/data/"],
-    "temp_path": [os.path.expanduser("~/Desktop/temp/")],
+    "temp_path": ["/Volumes/temp/ratrixcam/"], #"temp_path": [os.path.expanduser("~/Desktop/temp/")],
     "default_crf": [25],
     "default_fps": [30],
     "default_resolution": ["640x480"],

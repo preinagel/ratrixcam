@@ -28,8 +28,7 @@ def an_entry(**changes: object) -> CameraCalibration:
     fields.update(changes)
     return CameraCalibration.model_validate(fields)
 
-
-def test_the_calibration_file_round_trips_and_is_matched_by_index_name_and_mode(tmp_path: Path):
+def test_the_calibration_file_round_trips_and_is_matched_by_index_and_mode(tmp_path: Path):
     calibration = Calibration(calibrated="2026-11-19 10:00:00", code_version="abc1234", config_file="cfg.json", cameras=[an_entry()])
     path = tmp_path / "cfg_fps_calibration.json"
     _ = path.write_text(calibration.model_dump_json(indent=2))
@@ -38,7 +37,7 @@ def test_the_calibration_file_round_trips_and_is_matched_by_index_name_and_mode(
     assert loaded is not None
     assert loaded.for_camera(0, "subj001_cam1", 640, 480, 30) == an_entry()
     assert loaded.for_camera(1, "subj001_cam1", 640, 480, 30) is None  # another index
-    assert loaded.for_camera(0, "subj002_cam1", 640, 480, 30) is None  # another name: the config changed
+    assert loaded.for_camera(0, "subj002_cam1", 640, 480, 30) == an_entry()  # another name: still the same camera
     assert loaded.for_camera(0, "subj001_cam1", 1920, 1080, 30) is None  # another mode needs its own calibration
 
 

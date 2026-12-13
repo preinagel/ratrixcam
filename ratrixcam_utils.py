@@ -124,10 +124,13 @@ class Calibration(BaseModel):
     cameras: list[CameraCalibration]
 
     def for_camera(self, index: int, name: str, width: int, height: int, fps: int) -> CameraCalibration | None:
-        """The entry for the camera at this index, if it was calibrated under this name in this
-        requested mode; otherwise None, and the camera counts as uncalibrated."""
+        """The entry for the camera at this index, if it was calibrated in this
+        requested mode; otherwise None, and the camera counts as uncalibrated. `name`
+        is accepted for the callers and not used: the entry is the port's, whatever
+        the camera is called."""
+        _ = name
         for entry in self.cameras:
-            if (entry.index, entry.name, entry.requested_width, entry.requested_height, entry.requested_fps) == (index, name, width, height, fps):
+            if (entry.index, entry.requested_width, entry.requested_height, entry.requested_fps) == (index, width, height, fps):
                 return entry
         return None
 

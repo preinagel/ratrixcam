@@ -680,7 +680,7 @@ def run(
     if calibration is not None:
         entry = calibration.for_camera(device_id, params.name, params.width, params.height, params.fps)
         if entry is None:
-            print(f"WARNING: camera {params.name} has no calibration for {params.width}x{params.height} at {params.fps} fps under this name")
+            print(f"WARNING: camera {params.name} has no calibration for {params.width}x{params.height} at {params.fps} fps")
     if calibration is not None and entry is not None:
         rate = Rate(entry.rate, entry.uncertainty, f"the calibration of {calibration.calibrated}")
         if abs(measured.rate - entry.rate) > 3 * (measured.uncertainty + entry.uncertainty):
