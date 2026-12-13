@@ -25,9 +25,6 @@ The first session for a new study, launch the config editor one of three ways (a
   *From the script editor, you can export as "Application" to create a clickable launcher*
 - Double click the config editor launcher, if already created
 
-> [!TIP]
-> It is highly recommended that you use the config editor rather than hand-editing the json file. The editor has guardrails to protect against typos and to ensure config files are valid. The camera code does not check or enforce those requirements.
-
 Edit the config fields for the new study (typically fixed for all sessions in a study)
 * Config file name: default ~/Desktop/camera_config.json; choose a unique name if you will have more than one study
 * Machine name: the network name of the machine will appear as a default option; click "Add new" if you wish to use a different nickname for the machine.
@@ -45,11 +42,9 @@ Edit the config fields for the new study (typically fixed for all sessions in a 
   * CRF: compression setting (see VideoProcUserManual for details)
   * FPS: nominal frame rate; 30 FPS has minimal dropped frames
   * Resolution: 640x480 recommended; anything higher drops frames 
-  
+
 > [!TIP]
-> <small>
-> The cameras will not launch unless the number of connected cameras is exactly the number the config file specifies. If your mac has a webcam or built-in camera it counts as one of the cameras; disable it if you do not intend to record from it as one of the camera feeds.
-> </small>
+> It is highly recommended that you use the config editor rather than hand-editing the json file. The editor has guardrails to protect against typos and to ensure config files are valid. The camera code does not check or enforce those requirements.
  
 ### 2.2. Launch camera software
 At run time, the cameras can be launched three ways:
@@ -65,11 +60,13 @@ When a recording session starts it launches Ratrixcam Viewer in a browser window
 <img src="img/ExampleCameraDisplay_2cams.png" alt="compact display" width="300"> <br>
 
 > [!TIP]
-> <small>The first time you test a new config file or camera setup, verify that the labels you have assigned match the actual subjects and views of the cameras. If not, either move the cameras to the correct USB port or change the order of entries on the list to match the cameras. Although these labels are stable, it is best practice to visually verify them every run. If labels are wrong, the wrong information will be embedded in folder and filenames, manifests, metadata, and printed on every video frame.</small>
+> The cameras will not launch unless the number of connected cameras is exactly the number the config file specifies. If your mac has a webcam or built-in camera it counts as one of the cameras; disable it if you do not intend to record from it as one of the camera feeds.
+ 
+Although camera IDs are stable once configured, it is best practice to visually verify that the labels on the images match the fields of view at the beginning of every run. If these labels are wrong, the data are badly compromised: false information will be embedded in folder and filenames, manifests, metadata, and printed on every video frame.
 
-Move the terminal window to where you will be able to watch the messages that scroll by, and watch for warnings:<br><br><img src="img/startupterminal.png" alt="example terminal" width="400"><br>
+Move the terminal window to where you will be able to see any warnings that may appear:<br><br><img src="img/startupterminal.png" alt="example terminal" width="400"><br>
 
-The button to stop the cameras appears in a separate window; in the dock it looks like a Python icon:
+The button to stop the cameras appears in a separate window; if you don't see it, look for a Python icon in the doc to bring it to the foreground:
 <br>
 <img src="img/controlwidget.png" alt="stop button" width="150" alignment="left" style="margin-right: 20px;"> 
 <img src="img/pythonicon.png" alt="python icon" width="30" alignment="right"> 
