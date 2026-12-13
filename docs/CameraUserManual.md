@@ -84,7 +84,7 @@ The rate of data accumulation depends on the number of cameras, resolution, and 
 
 The Ratrixcam Viewer displays the estimated amount of recording time left on the Save Drive at all times. Initially this is based on a conservative estimate; after all the cameras have saved a clip the estimate is based on the average rate of data accumulation during the run so far. An orange banner is displayed when there is less than 24h recording time left, at which time the estimate of time remaining becomes more conservative. A red warning is shown if there is estimated to be less than 1h left. All this is to alert the user in time to swap in a new drive *before* space runs out. To do this, simply eject the existing drive, disconnect it, and connect a new empty drive with the same drive name. If you do not stop the cameras, only a few frames will be dropped.
 
-To end a recording session, click the Stop Recording button. Watch the Terminal Window for messages as a graceful shutdown and cleanup is performed. When the terminal indicates shutdown is complete, *eject the save drive SSD before unplugging it*, unplug, replace it with an empty drive, and start a new run.   See below for abnormal termination conditions.
+To end a recording session, click the Stop Recording button. Watch the Terminal Window for messages as a graceful shutdown and cleanup is performed. When the terminal indicates shutdown is complete, *eject the save drive SSD*, unplug it, replace it with an empty drive, and start a new run.   See below for abnormal termination conditions.
 
 ### 2.4. The Save Drive (Post-Processing)
 A removed Save Drive contains videos and metadata in standard folders and file formats with descriptive names. 
@@ -116,7 +116,8 @@ Every run is assigned a unique Run ID: `ratrixcam_<YYYYMMDD>_<HHMMSS>_<8 random 
 
 Tools for handling the Save Drive are found in `videoproc`. This code automates compressing the videos, transferring them to a destination server, saving the associated metadata to standardized paths, and safely erasing the SSD drive. See `VideoProcUserManual` for details.
 
-#### 2.5 Abnormal termination conditions
+### 2.5 Abnormal termination conditions
+What happens if things go wrong:
 * If the Save Drive does get full during a run, un-transferred videos will accumulate in the temp path until the end of the run, space permitting. When the cameras are stopped, the software will try to move all the un-transferred clips to the save drive, and will request a new save drive if needed to do so.
 
 * If you don't have an adequate SSD drive when you stop the cameras, you can select **Abort Run** to stop the cameras without one. The terminal log and manifests will be closed properly but the end-of-run cleanup will be skipped, so untransferred videos and metadata files will remain in the temp drive. You will need to manually rescue them later. Note that the cameras will not launch again if there is anything in the temp folder; you must either hand-transfer the contents or rename the temp folder of the old run to allow a new run to begin. 
