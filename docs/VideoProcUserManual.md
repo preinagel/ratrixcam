@@ -2,17 +2,17 @@
 ## Overview
 videoproc is the companion to ratrixCam for what happens *after* a recording session: compressing the week's videos down to an archivable size, verifying that every compressed copy is sound, and only then deleting the bulky originals. It consists of two command-line tools in the `videoproc/` folder of this repository:
 
-- `compress_drive.py` compresses every video in a source folder into a standard archive layout, optionally choosing how hard to compress each clip from a quick motion analysis, and verifies each output as it goes.
-- `confirm_and_delete.py` re-checks, file by file, that a valid compressed copy exists at the archive for every original, and deletes the originals only when asked, only after showing you the tally, and only after you type `DELETE`.
+- `compress_drive.py` compresses every video in a source folder into a standard archive folder hierarchy, optionally setting how hard to compress each clip from a quick motion analysis, and verifies each output as it goes.
+- `confirm_and_delete.py` re-checks, file by file, that a valid compressed copy exists at the archive for every original, and deletes the originals only if asked to, only after showing you the tally, and only after you type `DELETE`.
 
 Compression is CPU-intensive — it can take longer than the video's own duration — so it is not run on the recording Mac during a session. We run it on a separate computer against folders copied off the recording drives. Both tools write a complete record of what they did, so you can later reconstruct how any archived clip was produced.
 
 ### System Operation in Brief
-- Run `compress_drive.py` on a session folder; it works unattended for hours.
+- Run `compress_drive.py` on a session folder. This runs unattended, and can take hours.
 - Read the summary it prints at the end: every file should be `compressed`, `copied`, or `already_done`, and nothing flagged for review.
-- Run `confirm_and_delete.py --delete` on the same folder; it checks every file, decodes every archived copy, prints a summary, and asks you to type `DELETE`.
+- Run `confirm_and_delete.py --delete` on the same folder. This checks every file, decodes every archived copy, prints a summary, and asks you to type `DELETE`.
 - Compare the summary with what you expected before typing `DELETE`.
-- Deal with whatever is left in the source folder (notes, listings, broken clips); the tool leaves those for you.
+- Check that the source drive or folder is empty.
 
 ## Operation Instructions in Detail
 
