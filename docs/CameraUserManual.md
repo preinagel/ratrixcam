@@ -25,7 +25,8 @@ The first session for a new study, launch the config editor one of three ways (a
   *From the script editor, you can export as "Application" to create a clickable launcher*
 - Double click the config editor launcher, if already created
 
->[!TIP]<small> It is highly recommended that you use the config editor rather than hand-editing the json file. The editor has guardrails to protect against typos and to ensure config files are valid. The camera code does not check or enforce those requirements.</small>
+> [!TIP]
+> It is highly recommended that you use the config editor rather than hand-editing the json file. The editor has guardrails to protect against typos and to ensure config files are valid. The camera code does not check or enforce those requirements.
 
 Edit the config fields for the new study (typically fixed for all sessions in a study)
 * Config file name: default ~/Desktop/camera_config.json; choose a unique name if you will have more than one study
