@@ -98,18 +98,43 @@ Instructions for setting up an 8-camera instance for deployment in an animal hou
 
 9.  Label computer box with its machine name and MAC address.
 10. Connect the powered USB hubs into thunderbolt ports, connect the hubs to power sources, power on the ports you plan to use.
-11. Connect a USB camera to each of 4 ports on each hub. Disconnect or disable any other webcam or built-in camera.
+11. Connect a USB camera to each of 4 ports on each hub. Disconnect or disable any other webcam or built-in camera. We have not tested more than 4 cameras on a single hub.
 
 ## Step 3. Configure and test cameras
 You will need a silver or white sharpie  
-1.  EDIT HERE [copy or move instructions to launch config editor & make a demo config file from the user manual] for setup purposes use subj000 and call the views cam1, cam2... cam8 
-2. EDIT HERE [Instructions to launch cameras copy from user manual]
-3. Camera IDs are assigned to USB ports, not the cameras themselves. Identify which ID is associated with each USB port in this configuration:
+1. Launch the config editor one of three ways (assuming you have installed the repo at ~/Desktop/ratrixcam):
+   - Open a terminal and type
+     ```
+     cd ~/Desktop/ratrixcam && python3 gui/config_editor.py
+     ```
+   - Open config_edit.applescript in the script editor (edit the path if necessary) and click "run". 
+     *From the script editor, you can export as "Application" to create a clickable launcher*
+   - Double click the config editor launcher, if already created
+   
+   For testing purposes use the default values. Add 8 cameras (or as many as you have), all subj000, name the views cam1, cam2... cam8.
+   
+2. Launch the cameras one of three ways:
+   - Open a terminal and type
+     ```
+     cd ~/Desktop/ratrixcam && python3 ratrixcam_IO.py -c ~/Desktop/camera_config.json
+     ```
+   - Open cam_start.applescript in the script editor and click "run"
+      *From the script editor, you can export as "Application" to create a clickable launcher*
+   - Double click the camera launcher, if already created  
+
+When a recording session starts it launches Ratrixcam Viewer in a browser window. This window passively displays the camera feeds and session status information. As each camera connects, its current view will start to update in the display; it may take 15-60 seconds for 8 cameras to start. This example shows the display for a two-camera test rig. The "Layout" button near top left toggles between strict layout (preserves empty spaces on the grid) and compact (fills available space to the extent possible).
+<br><img src="img/startupviewer.png" alt="example display" width="300" style="margin-right: 20px;"> 
+<img src="img/ExampleCameraDisplay_2cams.png" alt="compact display" width="300"> <br>
+
+> [!TIP]
+> The cameras will not launch unless the number of connected cameras is exactly the number the config file specifies. If your mac has a webcam or built-in camera it counts as one of the cameras; disable it if you do not intend to record from it as one of the camera feeds.
+
+3. Identify which Camera IDs is assigned to each USB port in this configuration:
    - [ ] Use display to determine which camera is "cam1"; label its USB port 1
    - [ ] Repeat for all 8 views 
    - [ ] Determine which thunderbolt port on the mac serves 1-4 vs. 5-8; label the ports, the USB hubs, and the Mac-end of the USB hubs' cables with this information.
  
-   >*Camera entries in the configuration file are assigned to the cameras in order of these IDs. If you use the same number of cameras plugged into the same ports on the USB hubs, and do not move USB hubs to different ports on the mac, the mapping of ID to USB port is stable.*
+   *Camera entries in the configuration file are assigned to the cameras in order of these IDs. If you use the same number of cameras plugged into the same ports on the USB hubs, and do not move USB hubs to different ports on the mac, the mapping of ID to USB port is stable.*
 
 4.  While cameras run, you should see videos appearing `/Volumes/temp/ratrixcam/`
 5.  After one clip duration has passed, you should see completed videos and their frame time files arriving on `/Volumes/data/` and disappearing from the temp folder.
