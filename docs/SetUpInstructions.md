@@ -44,7 +44,7 @@ Instructions for setting up an 8-camera instance for deployment in an animal hou
 6. Mount the camera case to a go-pro extender arm.
    - Tip: large thumb-screw GoPro screws are easier to work with in the dark, but think about which side you want them to protrude
    - Tip: zip-tie the camera's cable to the GoPro arm such that tension on the cable will not unplug or stress the connector at the camera board
-7. Connect the other end of the GoPro arm to a GoPro quick-disconnect connector, snapped into a flat adhesive-mount quick-disconnect base.
+7. Connect the other end of the GoPro arm to a quick-disconnect connector with flat adhesive-mount base.
 8.  Put polarizing film on IR-pass filters, mount filters on hoods, put hoods on cameras 
 
 ## Step 2. Prepare the Mac 
