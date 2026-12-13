@@ -7,16 +7,16 @@
 - Launch software  
   Camera images & status are displayed while recording 
 - Every week or so:
-  - Click "Stop Recording" (optional)
+  - Click "Stop Recording"
   - Swap out full SSD drive for empty one
-  - Relaunch cameras (if stopped)
+  - Relaunch cameras
   - On another machine, compress and transfer videos from SSD to permanent location
 
 ## 2. Operation Instructions in Detail  
 Before proceeding, follow SetUpInstructions to install the repo, mount temp and data drives, and calibrate cameras. (The cameras will launch without the calibration for testing purposes, but it's important to calibrate before collecting real data). The instructions below assume the default paths and file names.
 
-### 2.1. Create a config file
-Before your first run, launch the config editor one of three ways (assuming you have installed the repo at ~/Desktop/ratrixcam):
+### 2.1. Edit config file (first session)
+The first session for a new study, launch the config editor one of three ways (assuming you have installed the repo at ~/Desktop/ratrixcam):
 - Open a terminal and type
   ```
   cd ~/Desktop/ratrixcam && python3 gui/config_editor.py
@@ -24,12 +24,14 @@ Before your first run, launch the config editor one of three ways (assuming you 
 - Open config_edit.applescript in the script editor (edit the path if necessary) and click "run". 
   *From the script editor, you can export as "Application" to create a clickable launcher*
 - Double click the config editor launcher, if already created
+
 >[!TIP]<small> It is highly recommended that you use the config editor rather than hand-editing the json file. The editor has guardrails to protect against typos and to ensure config files are valid. The camera code does not check or enforce those requirements.</small>
 
-Edit the config fields
+Edit the config fields for the new study (typically fixed for all sessions in a study)
+* Config file name: default ~/Desktop/camera_config.json; choose a unique name if you will have more than one study
 * Machine name: the network name of the machine will appear as a default option; click "Add new" if you wish to use a different nickname for the machine.
-* Labels which are meant to be fixed for the duration of a study. These are used in video folder and/or file names and on video frame overlays; 2-8 characters recommended.  
-  * Study Label: a short string identifying the overall study 
+* These labels are meant to be fixed for the duration of a study. They appear in video folder and/or file names and on video frame overlays; 2-8 characters recommended.  
+  * Study Label: a short string/acronym identifying the overall study
   * Subject prefix: a short string preceding subject IDs (e.g. 'subj','mouse','rat'...)
 * Settings that apply to all cameras:
   * Clip length: the continuous video recording is saved in short clips for ease of handling. For data collection 600s clip is recommended; 60s is convenient for testing a rig quickly.
@@ -40,8 +42,8 @@ Edit the config fields
   * View: the viewpoint of camera; included in folder names, filenames, and frame overlays
   * Position: where you want the camera's live view to appear on the display (no effect on the recorded data)
   * CRF: compression setting (see VideoProcUserManual for details)
-  * FPS: nominal frame rate; 30 FPS recommended, see below for details.
-  * Resolution:  640x480 recommended, see below for details.
+  * FPS: nominal frame rate; 30 FPS has minimal dropped frames
+  * Resolution: 640x480 recommended; anything higher drops frames 
   
 > [!TIP]<small>The cameras will not launch unless the number of connected cameras is exactly the number the config file specifies. If your mac has a webcam or built-in camera it counts as one of the cameras; disable it if you do not intend to record from it as one of the camera feeds.</small>
  
