@@ -1,67 +1,88 @@
+# VideoProc
+## 1. Overview
+****VideoProc**** is the companion to ratrixCam for what happens *after* a recording session: compressing the week's videos down to an archivable size, verifying that every compressed copy is sound, and only then deleting the large raw video files. It consists of two command-line tools in the `videoproc/` folder of this repository:
 
-## Overview
-videoproc is the companion to ratrixCam for what happens *after* a recording session: compressing the week's videos down to an archivable size, verifying that every compressed copy is sound, and only then deleting the bulky originals. It consists of two command-line tools in the `videoproc/` folder of this repository:
+- `compress_drive.py` compresses every video listed in the session manifests and saves the compressed version at the archive destination.
+- `confirm_and_delete.py` re-checks that a valid compressed copy of each video exists at the archive before deleting the originals to clear the SSD for re-use.
 
-- `compress_drive.py` compresses every video in a source folder into a standard archive folder hierarchy, optionally setting how hard to compress each clip from a quick motion analysis, and verifies each output as it goes.
-- `confirm_and_delete.py` re-checks, file by file, that a valid compressed copy exists at the archive for every original, and deletes the originals only if asked to, only after showing you the tally, and only after you type `DELETE`.
+Both tools save their own log files to the destination archive for data provenance purposes.
 
-Compression is CPU-intensive — it can take longer than the video's own duration — so it is not run on the recording Mac during a session. We run it on a separate computer against folders copied off the recording drives. Both tools write a complete record of what they did, so you can later reconstruct how any archived clip was produced.
+We recommend dedicating a second computer to compression; these instructions assume you use another Mac and the drives are APFS formatted. 
 
-### System Operation in Brief
-- Run `compress_drive.py` on a session folder. This runs unattended, and can take hours.
-- Read the summary it prints at the end: every file should be `compressed`, `copied`, or `already_done`, and nothing flagged for review.
-- Run `confirm_and_delete.py --delete` on the same folder. This checks every file, decodes every archived copy, prints a summary, and asks you to type `DELETE`.
-- Compare the summary with what you expected before typing `DELETE`.
-- Check that the source drive or folder is empty.
+**System Operation in Brief**
+- Attach a **Save Drive** SSD to compression computer and run `compress_drive.py`. This runs unattended for many hours.  
+- Read the summary it prints at the end to check if anything was flagged for review; review if necessary.
+- Run `confirm_and_delete.py --delete` on the same drive. This verifies that every video has a good compressed copy at the destination.
+- Read the summary it prints at the end. If all is as expected, type `DELETE` to remove the files from the drive.
+- `Empty Trash` or `Empty Recycle Bin` before ejecting the SSD. Then it is ready to re-use.
 
-## Operation Instructions in Detail
+## 2. Standard operation Instructions 
+The recommended workflow is to plug a **Save Drive** SSD into the compression computer after removal from a rig and start `compress_drive` immediately. This allows enough time to process and clear the drive before the next drive swap, and avoids ever transferring the large raw video files to any other media.  Alternatively, one can transfer the entire SSD contents to a folder on a local hard drive or network server, and then run `compress_drive` on that folder.  
 
-### Preparing
-Both tools are run from a terminal, from the `videoproc/` folder of your clone of this repository. They need `ffmpeg` on the PATH and Python 3 with `opencv-python` and `numpy`. The source folder and the destination (archive) folder must both exist. If your archive contains files named by an older convention, see *Legacy filenames* under Technical Details before you start.
+### 2.1 Preparing
+Both tools are run from a terminal, from the `videoproc/` folder of your clone of this repository. They need `ffmpeg` on the PATH and Python 3 with `opencv-python` and `numpy`. The source folder and the destination (archive) folder must both exist. 
 
 Every command begins by asking you to press Enter after it prints its configuration, so you can catch a wrong path or flag before anything happens.
 
-### Compressing a session folder
-A typical command looks like
-
+### 2.2 Compressing a **Save Drive** SSD
+In a terminal type:
 ```
 cd <path-to-clone>/videoproc
-python3 -u compress_drive.py <source folder> <archive root> --output_studyname <NAME> --pattern '<glob>' --motion_detection --motion_threshold 0.001
+python3 -u compress_drive.py <source folder> <archive root> EDIT HERE SYNTAX OF BASIC CALL
 ```
-
-`<source folder>` is searched with `--pattern` (a glob relative to the source; the default `**/LS*/*.mp4` finds `.mp4` files inside folders whose names start with `LS`). Every clip found gets a destination path built from its own filename:
-
+This processes every video clip listed in the manifests that were saved in the run metadata folder by ratrixCam using default settings. Each video clip is compressed and saved to the archive in the path:
 ```
 <archive root>/<subjectID>/<NAME>_<subjectID>_<view>_<YYYYMMDD>/<subjectID>_<view>_<YYYYMMDD>_<HH-MM-SS>.mp4
 ```
+The frame-time file of each video travels alongside it.
 
-so the archive is organized by subject, then by subject-view-day, regardless of how the source folders were arranged.
+As `compress_drive` runs, the terminal reports progress one block per clip. On an 8-core Apple-silicon Mac a 10-minute 640×480 clip takes roughly EDIT HERE CHECK THESE NUMBERS 15–25 seconds, i.e. 150–250 clips per hour. If the source or archive is on a network volume that drops out, the tool pauses and retries for up to ten hours before giving up.
 
-As it runs, the terminal shows one block per clip: the filename, whether motion was found (if motion detection is on), which compression setting was chosen, and any problem. On an 8-core Apple-silicon Mac a 10-minute 640×480 clip takes roughly 15–25 seconds, i.e. 150–250 clips per hour. If the source or archive is on a network volume that drops out, the tool pauses and retries for up to ten hours before giving up.
+At the end it prints a summary of the run, including the number of files transferred and any files flagged for human review, with the path of the file listing them. 
 
-At the end it prints a summary: how many files matched the pattern, how many rows were logged (these should be equal), a count per outcome, whether motion detection was on, and how many rows were flagged for human review, with the path of the file listing them. Files that were already correctly archived are reported as `already_done` and not touched, so re-running a folder is cheap and safe.
+`compress_drive` also transfers the metadata folder to the archive, at:
+```
+<archive root> EDIT HERE PATH OF RATRIXCAM RUN METADATA FOLDERS
+```
+and saves a log of its own operations to the archive, at:
+```
+<archive root> EDIT HERE  PATH OF COMPRESS DRIVE METADATA FOLDERS
+```
 
-What the tool will **not** do: it never deletes or modifies anything in the source folder; it never copies a file it cannot open; and it never silently overwrites a different video that happens to sit at the destination path — such collisions are flagged for you.
+#### What gets flagged for human review 
+EDIT HERE
 
-### Verifying and deleting the originals
+#### What happens in special cases 
+* If a good compressed version of a clip is found already at its destination in the archive, it is skipped and reported as `already_done`. Thus, re-running `compress_drive` on an already-processed drive is fast and safe.
+* After all the expected files and folders are transferred, any unexpected stray files found on the drive are transferred to the metadata folder on the archive.
+ 
+#### What the tool will *not* do
+`compress_drive` never deletes or modifies anything in the source folder; it never copies a file it cannot open; and it never silently overwrites a different video that happens to sit at the destination path — such collisions are flagged for human review.
+
+### 2.3 Verifying and deleting the originals
 When a folder has been compressed and the archive has been backed up, run
 
 ```
 cd <path-to-clone>/videoproc
-python3 -u confirm_and_delete.py <source folder> <archive root> --output_studyname <NAME> --pattern '<glob>' --delete
+python3 -u confirm_and_delete.py <source folder> <archive root> EDIT HERE NEW SYNTAX
+```
+This tool works in two passes. First, it runs fast checks on every video file in the manifests: verify a copy exists at the destination, it opens, it is compressed (not raw), its frame count equals the original's, and it is at least `--min_age_hours` old (default 24 hours, so that a nightly backup has had time to run). If anything fails these checks, the run stops with `REFUSING to delete` and states why.  If the fast checks clear, then each video on the archive is fully decoded (about 1–3 seconds per clip) to catch corruption in the compressed version. 
+
+A summary is printed and you are asked to type `DELETE` if you are satisfied.  If you type anything else, the run aborts with nothing deleted.
+
+Deletion removes the verified original files, recording each in `deletion_log.csv`.  
+
+Whether you delete or not, a log is produced and saved to 
+```
+EDIT HERE PATH OF VIDEOPROC RUN METADATA
 ```
 
-The tool works in two passes. First the cheap checks on every file: the filename parses, a copy exists at the destination, it opens, it is compressed (not raw), its frame count equals the original's, and it is at least `--min_age_hours` old (default 24 hours, so that a nightly backup has had time to run). If anything fails these checks and you did not pass `--delete_partial`, the run stops right there with `REFUSING to delete` and tells you why, before spending time on the second pass. Otherwise every surviving candidate is fully decoded with ffmpeg (about 1–3 seconds per clip) to catch corruption that a frame count cannot. Then the summary is printed and you are asked to type `DELETE`. Anything else aborts with nothing deleted.
+> [!TIP]
+> To see what the tool would decide without deleting anything, run the same command without `--delete` (add `--decode` to include the decode pass).
 
-Deletion removes the verified originals one at a time, recording each in `deletion_log.csv`. Folders left empty are removed; folders that still contain something — notes, listings, a clip that could not be verified — are kept and their contents listed, so what remains is exactly what needs a human decision.
-
-To see what the tool would decide without deleting anything, run the same command without `--delete` (add `--decode` to include the decode pass).
-
-### Working with several computers
-Several compressions may run at once against the same archive, from one or several computers, as long as each works on a different source folder; the shared run index is locked against simultaneous writes. Never run two jobs over the same source folder at the same time. A single computer is CPU-bound by one compression; a verification can overlap with it.
-
-## Settings
-
+## 3. Settings
+For deviations from defaults, there are several command line settings 
+EDIT HERE UPDATE TO REFLECT CURRENT CODE
 ### `compress_drive.py`
 | Argument | Default | Description |
 | ----------- | ----------- | ----------- |
@@ -91,7 +112,7 @@ Several compressions may run at once against the same archive, from one or sever
 | `--delete` | off | after the checks, delete the verified originals (asks you to type `DELETE`) |
 | `--delete_partial` | off | with `--delete`: proceed even if some files could not be verified (they are left in place). Without it, any unverified file blocks all deletion |
 
-### About motion detection
+## 4. About motion detection
 With `--motion_detection`, the tool samples every tenth frame of a clip at reduced resolution, subtracts a running background, and records the fraction of pixels that changed. The clip's motion score is a high percentile of those values; if it reaches `--motion_threshold`, the clip is encoded at a visually lossless setting, otherwise at a very strong compression that is adequate for an empty or sleeping-animal view. Our threshold was chosen empirically so that any clip in which an awake rat is present, however briefly, is kept at full quality.
 
 The threshold and percentile are specific to our cameras, lighting and animals; another setup will need its own calibration, which is why the tool's default is to compress everything at full quality and record the motion values (`motion_timeseries.csv`) for later analysis rather than act on them. Already-compressed sources are never motion-analysed: compression artifacts register as motion and would defeat the purpose.
@@ -100,8 +121,7 @@ The threshold and percentile are specific to our cameras, lighting and animals; 
 
 **Reviewing no-motion clips before deleting the raw video.** With motion review on (the default), every clip classified no-motion leaves a still of its highest-scoring sampled frame in the run's `no_motion_stills/` folder, named for the clip and the frame number. A clip in which even one sampled frame reaches the threshold is listed in `motion_review.csv` with its peak score and still, keeps its full motion time series, and is counted in the run summary by view. These are the clips most likely to hide a brief visit by the animal that the percentile rule tolerated; look at their stills, their time series, or the raw clip, and if the classification was wrong, re-run with a different threshold and `--overwrite_compressed` before running `confirm_and_delete.py`. On our data about 3 % of no-motion clips are flagged.
 
-## Technical Details
-Information below here is not necessary to use the tools, but may be useful when something unexpected turns up or when reconstructing how an archived clip was made.
+ 
 
 ### Where metadata is saved
 Every run — compression or verification — creates its own folder under the archive root:
@@ -148,11 +168,5 @@ A valid source that is itself already compressed is copied byte-for-byte unless 
 
 `confirm_and_delete.py` applies the same table in report-only form and adds `not_at_destination`, `destination_invalid`, `too_recent` and `decode_failed`, all flagged. A file is deletable only if its status is `already_done` after the age gate and the decode check.
 
-### Compression settings in force
-Outputs are H.264 (`libx264`, `yuv420p`). With motion detection on, clips without motion use CRF 40 with a 1800-frame keyframe interval. Every other clip, including all clips when motion detection is off, is encoded at the CRF given by the camera policy in force. The policy currently in force is the lab's legacy rule in `legacy/legacy_rules.py`: task-chamber views (`lid`, `face`) use CRF 25; cage views (`buddy`, `home`) use CRF 30; any other view name uses CRF 25 and produces a warning, since an unknown view name usually means a misnamed file. The terminal log records the CRF chosen for each clip.
 
-### Legacy filenames and `custom_filename_parser.py`
-The tools recognize one filename shape, `<subjectID>_<view>_<YYYYMMDD>_<HH-MM-SS>.mp4`. For archives with older conventions, copy `custom_filename_parser_example.py` (in the repo folder) to `custom_filename_parser.py` next to it and implement `parse(stem)`, which receives the filename without extension and returns `(subjectID, view, YYYYMMDD, HH-MM-SS)` or `None`. The tools call it for any name the standard rule does not recognize. The file is excluded from version control because it describes your data, not the tool.
-
-### Timing and capacity
-On an 8-core Apple-silicon Mac with 10-minute 640×480 clips: compression about 12–15 s per clip plus about 11 s of motion detection when enabled; verification probe about one minute per thousand clips; decode about 1–3 s per clip. Raw clips of 200–770 MB typically compress to 1–60 MB depending on view and motion, an aggregate ratio of roughly 25–30 to one. The source and destination may both be on a network volume; a dropped mount pauses the run (fast retries for a minute, then every ten minutes, for up to ten hours) rather than failing it.
+ 
