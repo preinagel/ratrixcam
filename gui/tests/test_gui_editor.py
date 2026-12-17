@@ -249,6 +249,37 @@ def test_options_file_is_created_with_placeholders(server: Server):
     assert "machine_name" not in reply or reply.get("machine_name") is None
 
 
+def test_the_fresh_form_saved_as_is_holds_eight_cameras_cam1_to_cam8_and_validates(server: Server, tmp_path: Path):
+    """The form composes a fresh config from the served `fresh` values (run-level fields and
+    cameras) and `presets` (the advanced fields, the resolution split into width and height),
+    as config_editor.js's emptyConfig and fileObject do; saved untouched, it must pass the
+    recorder's checks and hold exactly the eight cameras in order."""
+    base, _ = server
+    _, reply = call(base, "GET", "/api/options")
+    fresh = cast(dict[str, object], reply["fresh"])
+    presets = cast(dict[str, object], reply["presets"])
+    cameras = cast(list[dict[str, object]], fresh["cameras"])
+    assert cameras == [{"subjID": "000", "view": f"cam{n}", "position": p} for n, p in enumerate("ABCDEFGH", 1)]
+    views = cast(dict[str, list[object]], reply["options"])["view"]
+    assert all(cam["view"] in views for cam in cameras)  # on the menus, so the form shows them as legal
+    width, height = (int(v) for v in str(presets["default_resolution"]).split("x"))
+    config: dict[str, object] = {
+        **{k: v for k, v in fresh.items()},
+        "default_crf": presets["default_crf"], "default_fps": presets["default_fps"],
+        "default_width": width, "default_height": height,
+        "default_cam_exposure": presets["default_cam_exposure"], "preview_interval": presets["preview_interval"],
+    }
+    target = tmp_path / "fresh.json"
+    code, saved = call(base, "PUT", f"/api/config?path={target}", config)
+    assert code == 200, saved
+    written = decode(target.read_bytes())
+    assert written["cameras"] == cameras and written["study_label"] == "Test" and written["subject_prefix"] == "subj"
+    code, back = call(base, "GET", f"/api/config?path={target}")
+    assert code == 200 and back["problems"] == []
+    _, after = call(base, "PUT", "/api/options", reply)  # saving the options never stores the fresh form
+    assert after == {"ok": True} and "fresh" not in json.loads(server[1].read_text())
+
+
 def test_options_round_trip_and_reset(server: Server):
     base, _ = server
     _, reply = call(base, "GET", "/api/options")

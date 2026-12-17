@@ -60,13 +60,21 @@ const state = {
   config: null, // the form's values; resolutions kept as "WxH" until written
 };
 
+// a fresh form, the starting point for a new rig's setup: the server's FRESH_FORM for the
+// run-level fields and the cameras (eight of them, cam1 to cam8), its presets for the
+// advanced fields; loading a file replaces all of it
 function emptyConfig() {
   const presets = (state.options && state.options.presets) || {};
+  const fresh = (state.options && state.options.fresh) || {};
   const c = {};
-  for (const f of RUN_FIELDS) c[f.key] = null;
+  for (const f of RUN_FIELDS) c[f.key] = fresh[f.key] != null ? fresh[f.key] : null;
   for (const f of ADVANCED_FIELDS) c[f.key] = presets[f.key] != null ? presets[f.key] : null;
   c.default_cam_exposure = presets.default_cam_exposure != null ? presets.default_cam_exposure : HIDDEN_DEFAULT_CAM_EXPOSURE;
-  c.cameras = [emptyCamera()];
+  c.cameras = (Array.isArray(fresh.cameras) && fresh.cameras.length ? fresh.cameras : [{}]).map((s) => {
+    const cam = emptyCamera();
+    for (const f of CAMERA_FIELDS) if (f.key !== "resolution" && s[f.key] !== undefined) cam[f.key] = s[f.key];
+    return cam;
+  });
   return c;
 }
 
