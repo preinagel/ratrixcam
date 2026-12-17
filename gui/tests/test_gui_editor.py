@@ -129,6 +129,29 @@ def test_tilde_in_paths_is_expanded_in_the_file(server: Server, tmp_path: Path):
     assert written["temp_path"] == str(Path.home() / "Desktop" / "temp") + "/"
 
 
+def test_a_saved_file_holds_every_run_level_key_even_an_empty_prefix(server: Server, tmp_path: Path):
+    """The recorder's config has no defaults for the run-level fields, so the file the editor
+    writes must state them all; an empty subject prefix is written as "", not dropped."""
+    base, _ = server
+    config = good_config(tmp_path)
+    config["subject_prefix"] = ""
+    target = tmp_path / "every_key.json"
+    code, reply = call(base, "PUT", f"/api/config?path={target}", config)
+    assert code == 200, reply
+    written = decode(target.read_bytes())
+    for key in ("machine_name", "save_path", "temp_path", "study_label", "subject_prefix", "time_slice", "cameras",
+                "default_crf", "default_fps", "default_width", "default_height", "default_cam_exposure", "preview_interval"):
+        assert key in written, key
+    assert written["subject_prefix"] == ""
+    code, reply = call(base, "GET", f"/api/config?path={target}")  # loads back as the same choice, with no problem
+    assert code == 200 and reply["exists"] is True and reply["problems"] == []
+    assert cast(dict[str, object], reply["config"])["subject_prefix"] == ""
+    missing = good_config(tmp_path)
+    del missing["default_crf"]
+    code, reply = call(base, "PUT", f"/api/config?path={tmp_path / 'no_crf.json'}", missing)
+    assert code == 400 and "default_crf" in problems(reply)  # the recorder refuses it, so the editor does not write it
+
+
 def test_name_not_ending_in_json_is_refused(server: Server, tmp_path: Path):
     base, _ = server
     target = tmp_path / "camera_config.txt"
@@ -226,6 +249,37 @@ def test_options_file_is_created_with_placeholders(server: Server):
     assert "machine_name" not in reply or reply.get("machine_name") is None
 
 
+def test_the_fresh_form_saved_as_is_holds_eight_cameras_cam1_to_cam8_and_validates(server: Server, tmp_path: Path):
+    """The form composes a fresh config from the served `fresh` values (run-level fields and
+    cameras) and `presets` (the advanced fields, the resolution split into width and height),
+    as config_editor.js's emptyConfig and fileObject do; saved untouched, it must pass the
+    recorder's checks and hold exactly the eight cameras in order."""
+    base, _ = server
+    _, reply = call(base, "GET", "/api/options")
+    fresh = cast(dict[str, object], reply["fresh"])
+    presets = cast(dict[str, object], reply["presets"])
+    cameras = cast(list[dict[str, object]], fresh["cameras"])
+    assert cameras == [{"subjID": "000", "view": f"cam{n}", "position": p} for n, p in enumerate("ABCDEFGH", 1)]
+    views = cast(dict[str, list[object]], reply["options"])["view"]
+    assert all(cam["view"] in views for cam in cameras)  # on the menus, so the form shows them as legal
+    width, height = (int(v) for v in str(presets["default_resolution"]).split("x"))
+    config: dict[str, object] = {
+        **{k: v for k, v in fresh.items()},
+        "default_crf": presets["default_crf"], "default_fps": presets["default_fps"],
+        "default_width": width, "default_height": height,
+        "default_cam_exposure": presets["default_cam_exposure"], "preview_interval": presets["preview_interval"],
+    }
+    target = tmp_path / "fresh.json"
+    code, saved = call(base, "PUT", f"/api/config?path={target}", config)
+    assert code == 200, saved
+    written = decode(target.read_bytes())
+    assert written["cameras"] == cameras and written["study_label"] == "Test" and written["subject_prefix"] == "subj"
+    code, back = call(base, "GET", f"/api/config?path={target}")
+    assert code == 200 and back["problems"] == []
+    _, after = call(base, "PUT", "/api/options", reply)  # saving the options never stores the fresh form
+    assert after == {"ok": True} and "fresh" not in json.loads(server[1].read_text())
+
+
 def test_options_round_trip_and_reset(server: Server):
     base, _ = server
     _, reply = call(base, "GET", "/api/options")
@@ -241,6 +295,31 @@ def test_options_round_trip_and_reset(server: Server):
     code, _ = call(base, "PUT", "/api/options?reset=1", {})
     assert code == 200
     assert "tail" not in views()
+
+
+def test_an_older_options_file_gains_the_fresh_form_s_values_so_the_form_opens_clean(server: Server):
+    """A legal-values file from before the fresh form keeps its own lists; on reading it, the
+    values the fresh form uses are appended to the lists that lack them and written back."""
+    base, options_file = server
+    _, reply = call(base, "GET", "/api/options")
+    older = cast(dict[str, list[object]], reply["options"])
+    older["view"] = ["view1"]
+    older["study_label"] = ["OldStudy"]
+    older["subjID"] = ["123"]
+    code, _ = call(base, "PUT", "/api/options", reply)
+    assert code == 200
+    _, migrated = call(base, "GET", "/api/options")
+    options = cast(dict[str, list[object]], migrated["options"])
+    assert options["view"] == ["view1"] + [f"cam{n}" for n in range(1, 9)]  # appended, the old entry kept
+    assert options["study_label"] == ["OldStudy", "Test"] and options["subjID"] == ["123", "000"]
+    fresh = cast(dict[str, object], migrated["fresh"])
+    for key in ("study_label", "subject_prefix", "time_slice", "save_path", "temp_path"):
+        assert fresh[key] in options[key], key  # every fresh value is on its menu: the form reports no problem
+    for camera in cast(list[dict[str, object]], fresh["cameras"]):
+        assert camera["subjID"] in options["subjID"] and camera["view"] in options["view"]
+    assert json.loads(options_file.read_text())["options"]["view"][-1] == "cam8"  # written back with the file
+    code, _ = call(base, "PUT", "/api/options?reset=1", {})  # leave the shared server as it was
+    assert code == 200
 
 
 def test_malformed_options_are_refused(server: Server):

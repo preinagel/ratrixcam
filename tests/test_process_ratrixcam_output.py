@@ -140,7 +140,7 @@ def test_a_run_folder_without_manifests_is_skipped_but_still_carried(tmp_path, c
     _ = add_run(root, clips, RUN_ID, ("10-00-00",))
     empty_run = root / "ratrixcam_run_metadata" / "ratrixcam_20250101_120000_00000000"
     empty_run.mkdir()
-    (empty_run / "camera_config_test.json").write_text(json.dumps({"study_label": STUDY, "subject_prefix": "subj"}))
+    (empty_run / "camera_config_test.json").write_text(json.dumps({"study_label": STUDY, "subject_prefix": "subj", "cameras": []}))
     (empty_run / "notes.txt").write_text("recorded nothing\n")
 
     result = run_wrapper(root, dest)
@@ -165,6 +165,59 @@ def test_compress_without_a_config_copy_skips_the_run(tmp_path, clips):
     assert f"run {RUN_ID} skipped" in result.stdout
     assert not (dest / SUBJECT).exists()
     assert (dest / "ratrixcam_run_metadata" / RUN_ID / "notes.txt").exists()  # carried all the same
+
+
+def test_the_config_copy_is_told_by_its_content_among_the_run_folder_s_other_json_files(tmp_path, clips):
+    """A 1.0 run folder holds three .json files: the config copy, the frame-rate calibration
+    file and the status file. Only the one with a study label and a camera list is the config."""
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    _ = make_drive(root, clips)
+    meta = root / "ratrixcam_run_metadata" / RUN_ID
+    _ = (meta / "camera_config_test_fps_calibration.json").write_text(json.dumps({"version": 1, "calibrated": "2026-12-02 16:12:27", "code_version": "x", "config_file": "camera_config_test.json", "cameras": []}))
+    _ = (meta / "ratrixcam_status.json").write_text(json.dumps({"schema": 1, "run": {"run_id": RUN_ID}}))
+    _ = (meta / "broken.json").write_text("{ not json")  # unreadable: not a config copy either
+
+    result = run_wrapper(root, dest)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "expected one camera config copy" not in result.stdout
+    assert (dest / SUBJECT / f"{STUDY}_{SUBJECT}_view1_{DATE}" / fname("10-00-00")).exists()  # the config copy's study label was used
+    for name in ("camera_config_test.json", "camera_config_test_fps_calibration.json", "ratrixcam_status.json"):
+        assert (dest / "ratrixcam_run_metadata" / RUN_ID / name).exists()  # all carried with the folder
+
+
+def test_two_config_like_files_in_a_run_folder_keep_the_warning_and_skip_the_run(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    _ = make_drive(root, clips)
+    meta = root / "ratrixcam_run_metadata" / RUN_ID
+    _ = (meta / "camera_config_other.json").write_text(json.dumps({"study_label": "Other", "subject_prefix": "subj", "cameras": []}))
+
+    result = run_wrapper(root, dest)
+    assert result.returncode == 1
+    assert f"expected one camera config copy in {meta}, found 2" in result.stdout
+    assert f"run {RUN_ID} skipped" in result.stdout
+    assert not (dest / SUBJECT).exists()
+
+
+def test_a_config_copy_without_a_subject_prefix_leaves_the_run_unknown_unless_overridden(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    _ = make_drive(root, clips)
+    copy = root / "ratrixcam_run_metadata" / RUN_ID / "camera_config_test.json"
+    _ = copy.write_text(json.dumps({"study_label": STUDY, "cameras": []}))  # the recorder supplies no default prefix
+
+    result = run_wrapper(root, dest)
+    assert result.returncode == 1
+    assert "camera_config_test.json has no subject_prefix" in result.stdout
+    assert f"run {RUN_ID} skipped" in result.stdout
+    assert not (dest / SUBJECT).exists()
+
+    dest2 = tmp_path / "dest2"
+    dest2.mkdir()
+    result = run_wrapper(root, dest2, extra_args=["--studyname", STUDY, "--subject_prefix", "subj"])
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert (dest2 / SUBJECT / f"{STUDY}_{SUBJECT}_view1_{DATE}" / fname("10-00-00")).exists()
 
 
 def test_studyname_and_prefix_arguments_override_the_config_copy(tmp_path, clips):

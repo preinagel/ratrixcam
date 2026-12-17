@@ -45,7 +45,7 @@ SHIPPED_OPTIONS: dict[str, list[object]] = {
     "study_label": ["Test"],
     "subject_prefix": ["subj"],
     "subjID": ["000"],
-    "view": ["view1"],
+    "view": [f"cam{n}" for n in range(1, 9)],  # the fresh form's eight views
     "time_slice": [60, 600],
     "save_path": ["/Volumes/data/"],
     "temp_path": ["/Volumes/temp/ratrixcam/"], #"temp_path": [os.path.expanduser("~/Desktop/temp/")],
@@ -64,6 +64,18 @@ PRESETS: dict[str, object] = {
     "default_resolution": "640x480",
     "default_cam_exposure": 0, # unsupported feature, kept for future development
     "preview_interval": 1,
+}
+# what a fresh form (no file loaded) starts with, the starting point for a new rig's setup:
+# the first shipped value of each run-level field (the machine name left unset: absent means
+# the hostname) and eight cameras, subject "000", views cam1 to cam8 at positions A to H, no
+# per-camera overrides; the advanced fields take PRESETS. Served with the options, not stored.
+FRESH_FORM: dict[str, object] = {
+    "study_label": SHIPPED_OPTIONS["study_label"][0],
+    "subject_prefix": SHIPPED_OPTIONS["subject_prefix"][0],
+    "time_slice": SHIPPED_OPTIONS["time_slice"][0],
+    "save_path": SHIPPED_OPTIONS["save_path"][0],
+    "temp_path": SHIPPED_OPTIONS["temp_path"][0],
+    "cameras": [{"subjID": "000", "view": f"cam{n}", "position": position} for n, position in enumerate("ABCDEFGH", 1)],
 }
 # the file's key order: run-level fields, the cameras, then the advanced defaults at the end
 FILE_KEY_ORDER = ["machine_name", "save_path", "temp_path", "study_label", "subject_prefix", "time_slice", "cameras",
@@ -102,6 +114,15 @@ def load_options(options_file: str) -> dict[str, object]:
         options["machine_name"].append(old_name)
     for key in [k for k in options if k not in SHIPPED_OPTIONS]:
         del options[key]  # a list an earlier version of the editor kept
+    # the fresh form's values join the lists an older file lacks them in, so that the form
+    # opens without a "(not in list)" entry on any installation; a one-time migration
+    for key in ("study_label", "subject_prefix", "time_slice", "save_path", "temp_path"):
+        if FRESH_FORM[key] not in options[key]:
+            options[key].append(FRESH_FORM[key])
+    for camera in cast(list[dict[str, object]], FRESH_FORM["cameras"]):
+        for key in ("subjID", "view"):
+            if camera[key] not in options[key]:
+                options[key].append(camera[key])
     for key in ("save_path", "temp_path"):
         options[key] = [os.path.expanduser(p) if isinstance(p, str) else p for p in options[key]]
     presets = cast(dict[str, object], data.setdefault("presets", {}))
@@ -241,6 +262,7 @@ class EditorHandler(SimpleHTTPRequestHandler):
             data["machine_id_now"] = machine_id()
             data["machine_mismatch"] = data.get("machine_id") != data["machine_id_now"]
             data["options_file"] = self.options_file
+            data["fresh"] = json.loads(json.dumps(FRESH_FORM))  # a copy: the form may edit what it gets
             self.send_json(data)
             return
         if path == "/api/config":
@@ -281,7 +303,7 @@ class EditorHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "options must be an object"}, HTTPStatus.BAD_REQUEST)
                 return
             data["machine_id"] = machine_id()  # saving from this machine binds the file to it
-            for key in ("machine_id_now", "machine_mismatch", "options_file", "machine_name"):  # added by GET, not stored
+            for key in ("machine_id_now", "machine_mismatch", "options_file", "fresh", "machine_name"):  # added by GET, not stored
                 _ = data.pop(key, None)
             write_json(self.options_file, data)
             self.send_json({"ok": True})

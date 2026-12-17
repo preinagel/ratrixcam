@@ -85,18 +85,35 @@ def find_runs(root: Path) -> list[RatrixcamRun]:
         manifests_dir = run_dir / MANIFESTS_DIRNAME
         manifests = sorted(p for p in manifests_dir.glob(f"*{MANIFEST_SUFFIX}") if p.is_file()) if manifests_dir.is_dir() else []
         studyname = prefix = None
-        configs = sorted(run_dir.glob("*.json"))
+        configs = _config_copies(run_dir)
         if len(configs) != 1:
             print(f"WARNING: run {run_id}: expected one camera config copy in {run_dir}, found {len(configs)}")
+        elif "subject_prefix" not in configs[0][1]:  # the recorder's config has no default for it
+            print(f"WARNING: run {run_id}: the camera config copy {configs[0][0].name} has no subject_prefix")
         else:
-            try:
-                config = cast(dict[str, object], json.loads(configs[0].read_text()))
-                studyname = str(config["study_label"])
-                prefix = str(config.get("subject_prefix", "subj"))
-            except (OSError, ValueError, KeyError) as e:
-                print(f"WARNING: run {run_id}: could not read study label from {configs[0]}: {e}")
+            config = configs[0][1]
+            studyname = str(config["study_label"])
+            prefix = str(config["subject_prefix"])
         runs.append(RatrixcamRun(run_id, run_dir, manifests, studyname, prefix))
     return runs
+
+
+def _config_copies(run_dir: Path) -> list[tuple[Path, dict[str, object]]]:
+    """The camera config copies in a run folder, told by their content: a .json file whose
+    top level holds both "study_label" and "cameras". The folder also holds the frame-rate
+    calibration file ("cameras" without a study label) and the status file, and a file that
+    cannot be read or parsed is simply not a config copy."""
+    found: list[tuple[Path, dict[str, object]]] = []
+    for path in sorted(run_dir.glob("*.json")):
+        try:
+            data = cast(object, json.loads(path.read_text()))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            config = cast(dict[str, object], data)
+            if "study_label" in config and "cameras" in config:
+                found.append((path, config))
+    return found
 
 
 # ----------------------------------------------------------------------------- carrying folders
