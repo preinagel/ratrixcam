@@ -114,6 +114,15 @@ def load_options(options_file: str) -> dict[str, object]:
         options["machine_name"].append(old_name)
     for key in [k for k in options if k not in SHIPPED_OPTIONS]:
         del options[key]  # a list an earlier version of the editor kept
+    # the fresh form's values join the lists an older file lacks them in, so that the form
+    # opens without a "(not in list)" entry on any installation; a one-time migration
+    for key in ("study_label", "subject_prefix", "time_slice", "save_path", "temp_path"):
+        if FRESH_FORM[key] not in options[key]:
+            options[key].append(FRESH_FORM[key])
+    for camera in cast(list[dict[str, object]], FRESH_FORM["cameras"]):
+        for key in ("subjID", "view"):
+            if camera[key] not in options[key]:
+                options[key].append(camera[key])
     for key in ("save_path", "temp_path"):
         options[key] = [os.path.expanduser(p) if isinstance(p, str) else p for p in options[key]]
     presets = cast(dict[str, object], data.setdefault("presets", {}))

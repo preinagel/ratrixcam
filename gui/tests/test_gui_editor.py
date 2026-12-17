@@ -297,6 +297,31 @@ def test_options_round_trip_and_reset(server: Server):
     assert "tail" not in views()
 
 
+def test_an_older_options_file_gains_the_fresh_form_s_values_so_the_form_opens_clean(server: Server):
+    """A legal-values file from before the fresh form keeps its own lists; on reading it, the
+    values the fresh form uses are appended to the lists that lack them and written back."""
+    base, options_file = server
+    _, reply = call(base, "GET", "/api/options")
+    older = cast(dict[str, list[object]], reply["options"])
+    older["view"] = ["view1"]
+    older["study_label"] = ["OldStudy"]
+    older["subjID"] = ["123"]
+    code, _ = call(base, "PUT", "/api/options", reply)
+    assert code == 200
+    _, migrated = call(base, "GET", "/api/options")
+    options = cast(dict[str, list[object]], migrated["options"])
+    assert options["view"] == ["view1"] + [f"cam{n}" for n in range(1, 9)]  # appended, the old entry kept
+    assert options["study_label"] == ["OldStudy", "Test"] and options["subjID"] == ["123", "000"]
+    fresh = cast(dict[str, object], migrated["fresh"])
+    for key in ("study_label", "subject_prefix", "time_slice", "save_path", "temp_path"):
+        assert fresh[key] in options[key], key  # every fresh value is on its menu: the form reports no problem
+    for camera in cast(list[dict[str, object]], fresh["cameras"]):
+        assert camera["subjID"] in options["subjID"] and camera["view"] in options["view"]
+    assert json.loads(options_file.read_text())["options"]["view"][-1] == "cam8"  # written back with the file
+    code, _ = call(base, "PUT", "/api/options?reset=1", {})  # leave the shared server as it was
+    assert code == 200
+
+
 def test_malformed_options_are_refused(server: Server):
     base, _ = server
     assert call(base, "PUT", "/api/options", {"options": 3})[0] == 400
