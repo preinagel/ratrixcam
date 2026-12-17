@@ -88,10 +88,12 @@ def find_runs(root: Path) -> list[RatrixcamRun]:
         configs = _config_copies(run_dir)
         if len(configs) != 1:
             print(f"WARNING: run {run_id}: expected one camera config copy in {run_dir}, found {len(configs)}")
+        elif "subject_prefix" not in configs[0][1]:  # the recorder's config has no default for it
+            print(f"WARNING: run {run_id}: the camera config copy {configs[0][0].name} has no subject_prefix")
         else:
             config = configs[0][1]
             studyname = str(config["study_label"])
-            prefix = str(config.get("subject_prefix", "subj"))
+            prefix = str(config["subject_prefix"])
         runs.append(RatrixcamRun(run_id, run_dir, manifests, studyname, prefix))
     return runs
 

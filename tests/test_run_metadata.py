@@ -42,8 +42,8 @@ def make_config(tmp_path: Path) -> tuple[Config, Path]:
     for d in (temp, save, stills):
         d.mkdir(parents=True, exist_ok=True)
     data = {
-        "study_label": "Test", "cameras": [{"subjID": "001", "view": "cam1", "position": "A"}],
-        "default_fps": 30, "default_width": 640, "default_height": 480, "default_cam_exposure": -8.0,
+        "study_label": "Test", "subject_prefix": "subj", "cameras": [{"subjID": "001", "view": "cam1", "position": "A"}],
+        "default_crf": 25, "default_fps": 30, "default_width": 640, "default_height": 480, "default_cam_exposure": -8.0,
         "time_slice": 60, "preview_interval": 1, "save_path": str(save), "temp_path": str(temp),
     }
     config_path = tmp_path / "camera_config_in_use.json"

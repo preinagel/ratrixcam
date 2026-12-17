@@ -6,6 +6,7 @@
 
 const POSITIONS = ["A", "B", "C", "D", "E", "F", "G", "H"];
 const ADD = "__add__";
+const NONE = "__none__"; // the menu entry of a field that allows the empty string: saved as "", distinct from "not chosen"
 
 // kinds: name (used in file and folder names; maxLen per field), int, path,
 // resolution ("640x480"), machine (a free name for this computer), position
@@ -22,7 +23,7 @@ const RULES = {
 const RUN_FIELDS = [
   { key: "machine_name", label: "Machine name", kind: "machine", optional: true },
   { key: "study_label", label: "Study label", kind: "name", maxLen: 12 },
-  { key: "subject_prefix", label: "Subject prefix", kind: "name", maxLen: 12 },
+  { key: "subject_prefix", label: "Subject prefix", kind: "name", maxLen: 12, allowEmpty: true }, // "" = no prefix: subject names are the bare IDs
   { key: "time_slice", label: "Clip length (s)", kind: "int", min: 10, max: 3600 },
   { key: "save_path", label: "Save drive folder", kind: "path" },
   { key: "temp_path", label: "Temp folder", kind: "path" },
@@ -121,6 +122,7 @@ function checkValue(field, raw) {
     if (n < field.min || n > field.max) return { error: `Must be between ${field.min} and ${field.max}.` };
     return { value: n };
   }
+  if (field.allowEmpty && text === "") return { value: "" }; // the empty string is a value of its own for this field
   const rule = RULES[field.kind];
   if (!rule.re(field).test(text)) return { error: rule.help(field) };
   if (field.kind === "path" && text.split("/").includes("..")) return { error: "No .. in a path." };
@@ -156,7 +158,8 @@ function makeSelect(field, optionsKey, getCurrent, onChange) {
       refreshSelects(optionsKey);
       return;
     }
-    onChange(sel.value === "" ? null : (field.kind === "int" ? Number(sel.value) : sel.value));
+    if (sel.value === NONE) onChange("");
+    else onChange(sel.value === "" ? null : (field.kind === "int" ? Number(sel.value) : sel.value));
     sel._refresh(); // drops a "(not in list)" entry once a legal value replaced it, and the red outline with it
   });
   return sel;
@@ -168,8 +171,15 @@ function fillSelect(sel, field, optionsKey, current) {
   blank.value = "";
   blank.textContent = field.optional ? (field.options ? "(default)" : "(none)") : "— choose —";
   sel.appendChild(blank);
-  const values = field.kind === "position" ? POSITIONS : legalValues(optionsKey);
   let found = current == null;
+  if (field.allowEmpty) { // "(none)": the empty string, always on the menu and never removable
+    const none = document.createElement("option");
+    none.value = NONE;
+    none.textContent = "(none)";
+    if (current === "") { none.selected = true; found = true; }
+    sel.appendChild(none);
+  }
+  const values = field.kind === "position" ? POSITIONS : legalValues(optionsKey);
   for (const v of values) {
     const o = document.createElement("option");
     o.value = String(v);
@@ -213,7 +223,7 @@ function promptNewValue(field, optionsKey, title) {
     const ok = async () => {
       const { value, error } = checkValue(field, input.value);
       if (error) { err.textContent = error; return; }
-      if (optionsKey) {
+      if (optionsKey && value !== "") { // the empty string has its own "(none)" entry and never joins the list
         if (isLegal(optionsKey, value)) { err.textContent = "Already in the list."; return; }
         const list = legalValues(optionsKey).slice();
         list.push(value);
@@ -294,6 +304,7 @@ function problems() {
   const c = state.config, out = [];
   for (const f of [...RUN_FIELDS, ...ADVANCED_FIELDS]) {
     if (c[f.key] == null) { if (!f.optional) out.push(`${f.label} is not set`); }
+    else if (f.allowEmpty && c[f.key] === "") { /* "(none)": legal without being on the list */ }
     else if (!isLegal(f.key, c[f.key])) out.push(`${f.label}: "${c[f.key]}" is not in the list of legal values`);
   }
   if (c.temp_path && c.save_path && c.temp_path === c.save_path) out.push("The temp folder and the save drive folder must differ");
@@ -429,9 +440,10 @@ async function saveFile() {
 // every list the menus draw on, in the form's three sections, with which field(s) use it
 function listSections() {
   // an optional field's first entry ("(none)" for the machine name, "(default)" for a camera
-  // override) is always on the menu and never removable
+  // override) is always on the menu and never removable; so is the "(none)" of a field that
+  // allows the empty string (the subject prefix)
   const run = RUN_FIELDS.map((f) => ({
-    key: f.key, label: f.label, blank: f.optional ? "(none)" : null,
+    key: f.key, label: f.label, blank: f.optional || f.allowEmpty ? "(none)" : null,
     inUse: (v) => String(state.config[f.key]) === String(v),
   }));
   const cameras = CAMERA_FIELDS.filter((f) => f.options).map((f) => ({

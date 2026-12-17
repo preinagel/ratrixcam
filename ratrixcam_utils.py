@@ -28,11 +28,15 @@ class CameraConfig(BaseModel):
 class Config(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
+    # Every run-level field but machine_name is required: the config editor writes them all, so
+    # the copy in a run's metadata folder states everything the run did and videoproc reads it
+    # without guessing. The per-camera overrides (CameraConfig) stay optional: absent means the
+    # run's default.
     cameras: list[CameraConfig]
     machine_name: str | None = None  # a name for this camera computer, shown by the viewer; the hostname when absent
     study_label: str
-    subject_prefix: str = "subj"  # prefixed to every subjID to form the subject name, e.g. "rat"
-    default_crf: int = 25  # ffmpeg quality for cameras that do not set their own crf
+    subject_prefix: str  # prefixed to every subjID to form the subject name, e.g. "rat"; "" for none
+    default_crf: int  # ffmpeg quality for cameras that do not set their own crf
     default_fps: int
     default_width: int
     default_height: int

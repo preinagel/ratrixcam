@@ -200,6 +200,26 @@ def test_two_config_like_files_in_a_run_folder_keep_the_warning_and_skip_the_run
     assert not (dest / SUBJECT).exists()
 
 
+def test_a_config_copy_without_a_subject_prefix_leaves_the_run_unknown_unless_overridden(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    _ = make_drive(root, clips)
+    copy = root / "ratrixcam_run_metadata" / RUN_ID / "camera_config_test.json"
+    _ = copy.write_text(json.dumps({"study_label": STUDY, "cameras": []}))  # the recorder supplies no default prefix
+
+    result = run_wrapper(root, dest)
+    assert result.returncode == 1
+    assert "camera_config_test.json has no subject_prefix" in result.stdout
+    assert f"run {RUN_ID} skipped" in result.stdout
+    assert not (dest / SUBJECT).exists()
+
+    dest2 = tmp_path / "dest2"
+    dest2.mkdir()
+    result = run_wrapper(root, dest2, extra_args=["--studyname", STUDY, "--subject_prefix", "subj"])
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert (dest2 / SUBJECT / f"{STUDY}_{SUBJECT}_view1_{DATE}" / fname("10-00-00")).exists()
+
+
 def test_studyname_and_prefix_arguments_override_the_config_copy(tmp_path, clips):
     root, dest = tmp_path / "drive", tmp_path / "dest"
     dest.mkdir()

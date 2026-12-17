@@ -129,6 +129,29 @@ def test_tilde_in_paths_is_expanded_in_the_file(server: Server, tmp_path: Path):
     assert written["temp_path"] == str(Path.home() / "Desktop" / "temp") + "/"
 
 
+def test_a_saved_file_holds_every_run_level_key_even_an_empty_prefix(server: Server, tmp_path: Path):
+    """The recorder's config has no defaults for the run-level fields, so the file the editor
+    writes must state them all; an empty subject prefix is written as "", not dropped."""
+    base, _ = server
+    config = good_config(tmp_path)
+    config["subject_prefix"] = ""
+    target = tmp_path / "every_key.json"
+    code, reply = call(base, "PUT", f"/api/config?path={target}", config)
+    assert code == 200, reply
+    written = decode(target.read_bytes())
+    for key in ("machine_name", "save_path", "temp_path", "study_label", "subject_prefix", "time_slice", "cameras",
+                "default_crf", "default_fps", "default_width", "default_height", "default_cam_exposure", "preview_interval"):
+        assert key in written, key
+    assert written["subject_prefix"] == ""
+    code, reply = call(base, "GET", f"/api/config?path={target}")  # loads back as the same choice, with no problem
+    assert code == 200 and reply["exists"] is True and reply["problems"] == []
+    assert cast(dict[str, object], reply["config"])["subject_prefix"] == ""
+    missing = good_config(tmp_path)
+    del missing["default_crf"]
+    code, reply = call(base, "PUT", f"/api/config?path={tmp_path / 'no_crf.json'}", missing)
+    assert code == 400 and "default_crf" in problems(reply)  # the recorder refuses it, so the editor does not write it
+
+
 def test_name_not_ending_in_json_is_refused(server: Server, tmp_path: Path):
     base, _ = server
     target = tmp_path / "camera_config.txt"
