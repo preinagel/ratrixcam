@@ -55,7 +55,7 @@ It then compresses every video clip listed in the manifests and saves the compre
 
 The frame-time file of each video travels alongside it. 
 
-The camera's run metadata folder is also transferred to `<destination>/ratrixcam_run_metadata/<run id>/`. Recall that any stray files or folders found in the **Temp Drive** at the end of the camera run were saved in that run metadata folder.
+The camera's run metadata folder is also transferred to `<destination>/ratrixcam_run_metadata/<run id>/`. Recall that any stray files or folders found in the **Temp Folder** at the end of the camera run were saved in that run metadata folder.
 
 A full 4TB drive can take days to process. While processing, the terminal reports its progress per clip, and it saves its outputs to a new folder within `<destination>/videoproc_run_metadata/`.
 
