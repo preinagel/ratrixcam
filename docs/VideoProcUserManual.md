@@ -28,7 +28,28 @@ Both are called through the wrapper program `process_ratrixcam_output`, and save
 The recommended workflow is to plug a **Save Drive** SSD directly into the compression computer after removal from a rig. This minimizes the number of transfers and avoids ever transferring large raw video files.  If necessary, one can transfer the entire SSD contents to a folder on some other media, and then use the folder's path as the `<drive>` path.
 
 ### 1.1. Preparing
-Both tools are run from a terminal, from the `videoproc/` folder of your clone of this repository. They need `ffmpeg` on the PATH and Python 3 with `opencv-python` and `numpy`. The source folder and the destination (archive) folder must both exist. 
+Both tools are run from a terminal, from the `videoproc/` folder of your clone of this repository. They need `ffmpeg` on PATH and Python 3 with `opencv-python` and `numpy`. The source folder and the destination (archive) folder must both exist. 
+
+<details>
+<summary>Installing ffmpeg</summary>
+
+- To check if ffmpeg is already installed and on PATH, type `which ffmpeg`. 
+If it prints a path, it's on PATH. To verify it has the required encoder, type: 
+    ```
+    ffmpeg -hide_banner -encoders | grep libx264
+    ``` 
+    One line mentioning libx264 means it's there.  
+
+- If ffmpeg is not installed, here's how to install it with Homebrew:
+  - Check if Homebrew is installed with `brew --version`. If it prints a version number, it's installed. If not, install it with 
+      ```
+      /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+      ```
+      The installer asks for the administrator password and installs Apple's Command Line Tools if they are missing. At the end it prints two lines headed "Next steps" that add Homebrew to the PATH; **they must be run as printed**.  
+  - Install ffmpeg with `brew install ffmpeg`.
+    Homebrew's ffmpeg is built with the x264 library, so the libx264 encoder videoProc uses is included without any option.
+
+</details>
 
 ### 1.2. Compression 
 

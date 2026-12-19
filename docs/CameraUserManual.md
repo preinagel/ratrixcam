@@ -113,7 +113,7 @@ Every run is assigned a unique Run ID: `ratrixcam_<YYYYMMDD>_<HHMMSS>_<8 random 
 
 </blockquote>
 
-Tools for handling the **Save Drive Folder** are found in `ratrixcam/videoproc/`. This code automates compressing the videos, transferring them to a destination server, saving the associated metadata to standardized paths, and safely erasing the SSD drive. See the [Videoproc User Manual](./VideoProcUserManual.md) for details.
+Tools for handling the **Save Drive Folder** are found in `ratrixcam/videoproc/`. This code automates compressing the videos, transferring them to a destination server, saving the associated metadata to standardized paths, and safely erasing the SSD drive. See the [videoProc User Manual](./VideoProcUserManual.md) for details.
 
 ### 2.5 Abnormal termination conditions
 What happens if things go wrong:

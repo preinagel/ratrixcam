@@ -70,9 +70,8 @@ Instructions for setting up an 8-camera instance for deployment in an animal hou
 7. Connect the other end of the GoPro arm to a quick-disconnect connector with flat adhesive-mount base.
 8.  Put polarizing film on IR-pass filters, mount filters on hoods, put hoods on cameras 
 
-## 1.3. Step 2. Prepare the Mac 
-**Set up the mac from an administrator account**
-1. Set up a Mac Mini with desired user name and password
+## 1.3. Step 2. Prepare the Mac (requires an Administrator account)
+1. Set up the Mac with desired machine name, user name and password
 2. Connect to a network, download these programs, and install:
    - [ ]  Python 3.12 or later (from https://www.python.org/downloads/) 
    - [ ]  GitHub desktop  (from https://desktop.github.com/download/)
@@ -168,45 +167,39 @@ Instructions for setting up an 8-camera instance for deployment in an animal hou
      ```
    - Open config_edit.applescript in the script editor (edit the path if necessary) and click "run". <br>
      *Note: from the script editor, you can export as "Application" to create a clickable launcher*
-     
    - Double click the config editor launcher, if already created
-   
-   For testing purposes use the default values. Add 8 cameras (or as many as you have), all subj000, name the views cam1, cam2... cam8.
-   
-2. Launch the cameras one of three ways:
+2. For testing purposes, use the pre-loaded default values and click `Save`. (Naming your machine is optional)<br><br> 
+      <img src="img/config-editor-testsetup.png" alt="config for testing" width="400"> 
+3. Launch the cameras one of three ways:
    - Open a terminal and type
      ```
      cd ~/Desktop/ratrixcam && python3 ratrixcam_IO.py -c ~/Desktop/camera_config.json
      ```
    - Open cam_start.applescript in the script editor and click "run". <br>
       *Note: from the script editor, you can export as "Application" to create a clickable launcher*
-     
    - Double click the camera launcher, if already created  
-
-   When a recording session starts it launches **ratrixCam Viewer** in a browser window. This window passively displays the camera feeds and session status information. As each camera connects, its current view will start to update in the display; it may take 15-60 seconds for 8 cameras to start. It might look something like this after 7 of 8 cameras have started:
-   <br><img src="img/startupview-onenotloaded.png" alt="example display" width="500" style="margin-right: 20px;"> 
-
-   The terminal might look something like this:
-      <br><img src="img/startupterminal.png" alt="example terminal" width="500" style="margin-right: 20px;"> 
+4. When a recording session starts it launches **ratrixCam Viewer** in a browser window. This window passively displays the camera feeds and session status information. As each camera connects, its current view will start to update in the display; it may take 15-60 seconds for 8 cameras to start. It might look something like this after 7 of 8 cameras have started:<br><br> 
+   <img src="img/startupview-onenotloaded.png" alt="example display" width="500" > <br><br>
+   The terminal might look something like this:<br>
+      <br><img src="img/startupterminal.png" alt="example terminal" width="500" > 
    
    > [!TIP]
    > The cameras will not launch unless the number of connected cameras is exactly the number the config file specifies. If your Mac has a webcam or built-in camera it counts as one of the cameras; disable it if you do not intend to record from it as one of the camera feeds.
 
-3. Identify which Camera ID is assigned to each USB port in this configuration:
+5. Identify which Camera ID is assigned to each USB port in this configuration:
    - [ ] Use display to determine which camera is "cam1"; label its USB port 1
    - [ ] Repeat for all 8 views 
    - [ ] Determine which thunderbolt port on the Mac serves 1-4 vs. 5-8; label the ports, the USB hubs, and the Mac-end of the USB hubs' cables with this information.
  
    *This information is configuration-specific. Camera entries in the config file are assigned to the cameras in order of these IDs. If you use the same number of cameras plugged into the same ports on the USB hubs, and do not move USB hubs to different ports on the Mac, the mapping of ID to USB port is stable. If you change anything, the mapping may change.*
-
-4.  While cameras run, you should see videos appearing in your **Temp Folder** (default `/Volumes/temp/ratrixcam/`).
-5.  After one clip duration has passed, you should see completed videos and their frame time files arriving in your **Save Drive Folder** (default `/Volumes/data/`) and disappearing from your **Temp Folder**.
-6.  Stop cameras. The stop button is in a separate window that looks like this: 
+6.  While cameras run, you should see videos appearing in your **Temp Folder** (default `/Volumes/temp/ratrixcam/`).
+7.  After one clip duration has passed, you should see completed videos and their frame time files arriving in your **Save Drive Folder** (default `/Volumes/data/`) and disappearing from your **Temp Folder**.
+8.  Stop cameras. The stop button is in a separate window that looks like this: 
    <br> <img src="img/controlwidget.png" alt="stop button" width="200"> 
    <br> If you can't find it click on the Python icon in the Dock:
     <br> <img src="img/pythonicon.png" alt="python icon" width="50"> 
 
-7.  When the GUI or terminal indicates the run has ended, the **Temp Folder** should be gone, and all the data should be on the Save Drive.
+9.  When the GUI or terminal indicates the run has ended, the **Temp Folder** should be gone, and all the data should be on the Save Drive.
 
 ## 1.5. Step 4. Connecting in deployment location
 Once cameras are prepared and Mac is set up, bring to the location you want to deploy for final setup. You will need needle nose pliers, go-pro pliers/wrench, cable ties, and a silver or white sharpie.
