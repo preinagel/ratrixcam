@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using these metadata."
+title: "ratrixcam"
+type: software
+authors:
+  - family-names: "Bruell"
+    given-names: "Blake"
+  - family-names: "Riegner"
+    given-names: "Gabriel"
+    orcid: "https://orcid.org/0000-0001-5875-2027"
+    affiliation: "University of California, San Diego"
+  - family-names: "Reinagel"
+    given-names: "Pamela"
+    orcid: "https://orcid.org/0000-0002-6338-2611"
+    affiliation: "University of California, San Diego"
+license: MIT
+repository-code: "https://github.com/preinagel/ratrixcam"
