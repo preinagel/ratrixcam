@@ -261,11 +261,10 @@ The frame rates of the cameras must be calibrated for ratrixCam to save video fi
 - You must recalibrate whenever you:
   - replace/change a camera
   - move a camera to a different USB port
-  - change the name of the config file
   - change number of cameras
   - change any camera's resolution or frame rate
   - see a warning at launch time that the rig or camera is uncalibrated 
-
+- If you change the name of a config file, you must change the name of its calibration file to match or ratrixCam will not find it.
 
 You are now ready to record!
 

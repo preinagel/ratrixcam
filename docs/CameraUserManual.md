@@ -44,7 +44,7 @@ Edit the config fields for the new study (typically fixed for all sessions in a 
   * Resolution: 640x480 recommended; anything higher drops frames 
 
 > [!TIP]
-> It is highly recommended that you use the config editor rather than hand-editing the json file. The editor has guardrails to protect against typos and to ensure config files are valid. The camera code does not check or enforce those requirements.
+> It is highly recommended that you use the config editor rather than hand-editing the json file. The editor has guardrails to protect against typos and to ensure config files are valid. The camera code does not check or enforce all those requirements.
  
 ### 2.2. Launch camera software
 At run time, the cameras can be launched three ways:
@@ -77,7 +77,7 @@ The video files are organized in folders in the **Save Drive Folder** labeled by
 <img src="img/manifestsample.png" alt="example manifest" width="350" alignment="left"><br>
 
 > [!TIP]
-> Any activity on the computer whatsoever results in dropped frames. See [Set Up Instructions](./SetUpInstructions.md) for how to disable disruptive background processes. Avoid using the mouse or keyboard during a run; do not access the hard disk or data drive; do not lock the screen, put screen to sleep, or wake a sleeping screen. If you do these things, frames **will** be dropped. Dropped frames are filled in, so video time stays true.
+> Any activity on the computer whatsoever results in dropped frames. See [Set Up Instructions](./SetUpInstructions.md) for how to disable disruptive background processes. Avoid using the mouse or keyboard during a run; do not access the hard disk or data drive; do not lock the screen, put screen to sleep, or wake a sleeping screen. If you do these things, frames **will** be dropped. If two or more consecutive frames are dropped they are filled in, so video time stays close to true.
  
 The rate of data accumulation depends on the number of cameras, resolution, and frame rate, as well as the lighting conditions, amount of texture and clutter in the fields of view, and the amount of animal movement. We designed and tested the system for week-long continuous recordings from 8 cameras at 640x480 resolution, 30fps, recording rats in home cages under strong infrared illumination in infrared mode. Under those conditions we found that a 4TB external SSD drive was sufficient to hold one week of video output. Your mileage may vary.
 

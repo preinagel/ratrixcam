@@ -116,7 +116,7 @@ If `<drive>` holds more than one camera run, it attempts to process all of them.
 | valid, raw | valid, compressed, frame count matches | skip unless `--overwrite_compressed` | `already_done` | no |
 | valid, raw | valid, raw, frame count matches | skip unless `--overwrite_raw` |`raw_at_destination` | **yes** |
  
-* In any case where it tried to copy or write a compressed file to the destination but the file it just wrote is found to be invalid (missing, empty, cannot be opened, wrong frame count) the bad file is left at the destination, and it is flagged as `output_invalid`.
+* In any case where it tried to write a compressed file to the destination but the file it just wrote is found to be invalid (missing, empty, cannot be opened, wrong frame count) the bad file is left at the destination, and it is flagged as `output_invalid`.
 * A valid source file that is itself already compressed is copied byte-for-byte under any condition where a raw file would have been compressed, unless `--recompress` option is used. If `--recompress` is passed, a compressed source file is handled exactly as a raw source file. A second compression pass of an already-compressed file is generally a bad idea. This option exists for two emergency situations: (a) the raw file has been lost, but the compressed one is too large to keep and of high enough quality that a re-compressed one is worth having; or (b) the source file format doesn't match the codec of a ratrixCam raw video file but it actually is a raw video (from another recording source). 
 * See [Optional Settings](#options) for ways to alter some of these behaviors.  
 
@@ -136,7 +136,7 @@ The tool proceeds in steps:
 2. If all the fast checks clear, then each video on the archive is fully decoded to check for corruption in the compressed version. (For a folder with a week's worth of video from 8 cameras this could take 2-7 hours).
 3. A summary is printed, and you are asked to type `DELETE` to delete the originals.  If you type anything else, the run aborts with nothing deleted. Deletion removes the original raw video files from the source drive. Their associated frame-time files are also removed as long as the copy at the destination matches; otherwise they are kept and this fact is logged. A clip already missing from the source doesn't block deletion of the others.
 4. If you typed `DELETE` for the videos - or if there were no videos to delete - it will then check if the  ratrixCam run metadata folder copied to the destination matches the source byte-for-byte, and verify that all the run's clips are gone from the drive. If so, you are asked to type `DELETE` again to delete the original metadata folder. Otherwise the folder is kept and the reason is printed.
-5. Finally it reports if any other files were left behind. If there are any, it asks if you want a list of the leftover files saved on `<drive>`, requiring a y/n response.
+5. Finally it reports if any other files were left behind. If there are any that look like ratrixCam files, it asks if you want a list of the leftover files saved on `<drive>`, requiring a y/n response. Files that don't look like ratrixCam files are only counted on the terminal.
 6. A complete record of the run is saved in a new folder within `<destination>/videoproc_run_metadata/`.
 
 > [!CAUTION]
@@ -156,7 +156,7 @@ If `<drive>` holds more than one camera run, it attempts to process all of them.
 
 By default the program waits for `Enter` between the camera runs, so that users don't miss the terminal reports of each run. To override this use the `--no_pause` option. If a run cannot be processed it is skipped. 
 
-At the end, it reports the number of runs not processed, lists skipped runs if any, and states the number of runs that were processed. Finally, the leftover file check is run. If there are any, it asks if you want a list of the leftover files saved on `<drive>`, requiring a y/n response.
+At the end, it reports the number of runs not processed, lists skipped runs if any, and states the number of runs that were processed. Finally, the leftover file check is run. If there are any ratrixCam-like leftover files, it asks if you want a list of the leftover files saved on `<drive>`, requiring a y/n response.
 
 </details>
 
