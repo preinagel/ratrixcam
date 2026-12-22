@@ -99,7 +99,8 @@ Instructions for setting up an 8-camera instance for deployment in an animal hou
 
 7. Create a volume for your **Temp Folder**<br>
    This step protects you from accidentally filling up 100% of your startup disk, which would destabilize your Mac. A volume size of 50 GB is recommended, but leave at least 15% of drive capacity free for the operating system. There are two methods: the terminal method is preferable, but if that doesn't work, the menu method will suffice.
-   - a. Terminal method
+
+   **a. Terminal method** (this volume and its settings will survive a reboot)
       - [ ] Find the startup disk's container by typing:
          ```
          diskutil info / | grep "APFS Container"
@@ -115,15 +116,24 @@ Instructions for setting up an 8-camera instance for deployment in an animal hou
          sudo mdutil -i off /Volumes/temp
          mdutil -s /Volumes/temp
          ```
-      - Note: this volume will survive a reboot.<br><br>
-    - b. Menu method
+      - [ ] Verify the volume can be written to  
+         ```
+         touch /Volumes/temp/check && rm /Volumes/temp/check
+         ```
+         If this fails, volume may have mounted as read-only or under a different name.
+      - [ ] Verify the volume is bounded
+         ```
+         df -h /Volumes/temp
+         ```
+         If the quota is not what you set, the OS will not honor it and you could accidentally overfill your hard disk.
+
+    **b. Menu method** (Note: this volume and its settings will **not** survive a reboot; every time the Mac restarts you will need to re-mount the volume by double-clicking the .dmg file. Cameras will not launch if the volume is not found)
       - [ ] Open Disk Utility (`Applications/Utilities/Disk Utility`)
       - [ ] Select `File, New Image, Blank Image`
       - [ ] Name the volume `temp`, choose location for .dmg file
       - [ ] Set size to 50 GB 
       - [ ] Turn off spotlight indexing for the temp volume: `System Settings, Siri & Spotlight, Spotlight Privacy`, click `+` to add the temp volume
       - [ ] In the terminal type `mdutil -s /Volumes/temp` to verify
-      - NOTE: every time the mac restarts you will need to re-mount the volume by double-clicking the .dmg file. Cameras will not launch if the volume is not found.
 8. Connect an external SSD drive for your **Save Drive Folder** 
    - [ ] default paths assume this drive is named `data`
       If you don't have an SSD, a USB thumb drive will suffice for [Step 3](#14-step-3-configure-and-test-cameras). If you use a folder on the hard disk for [Step 3](#14-step-3-configure-and-test-cameras), create a volume for it as described for the **Temp Folder**.

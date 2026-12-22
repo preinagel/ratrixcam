@@ -34,7 +34,18 @@ Edit the config fields for the new study (typically fixed for all sessions in a 
 * Settings that apply to all cameras:
   * Clip length: the continuous video recording is saved in short clips for ease of handling. For data collection 600s clip is recommended; 60s is convenient for testing a rig quickly.
   * **Save Drive Folder**: where videos will be saved during the run. For data collection, a removable external SSD is recommended. 
-  * **Temp Folder**: this is where videos temporarily stream to before files are saved to the **Save Drive Folder**. This must be physically on the internal hard drive; a folder within its own volume is recommended (see [Set Up Instructions](SetUpInstructions.md)). The specified folder must either be non-existent or empty.
+  * **Temp Folder**: this is where videos temporarily stream to before files are saved to the **Save Drive Folder**. This must be physically on the internal hard drive; it is strongly recommended to put it in its own bounded volume (see [Set Up Instructions](SetUpInstructions.md)). By default the volume is `/Volumes/temp` and the **Temp Folder** is `/Volumes/temp/ratrixcam/`. **Temp Folder** must be a folder inside the volume, not the volume itself, and the folder must either be non-existent or empty for cameras to launch.
+  
+    <details>
+    <summary> More about temp folder recommendations </summary>
+
+    * The **Temp Folder** should be in its own volume because otherwise it could completely fill your startup drive, destabilizing your Mac.
+    * The temp volume's size should leave at least 15% of the startup drive free for the OS to allow stable OS operations. 
+    * The size of the temp volume determines how long the cameras can continue to save data if the **Save Drive** is unreachable or full. The suggested volume size of 50GB allows for about 3h of recording time in our recording conditions; your mileage may vary.
+    * The **Temp Folder** cannot be the volume itself, because macOS keeps its own items at a volume's root, which the launcher's empty-folder check refuses; and a non-empty temp folder could not be renamed to get around that block if it is a volume root.
+  
+    </details>
+
 * Camera settings, assigned to the cameras in order of the hardware ID (see SetUpInstructions). Add a camera for each camera on your rig, up to N=8.  
   * Subject: the subject ID; included in folder names, filenames, and frame overlays
   * View: the viewpoint of camera; included in folder names, filenames, and frame overlays
@@ -130,3 +141,5 @@ What happens if things go wrong:
 * If the program hangs such that the Stop Recording button is not responding and `Ctrl-C` in the terminal doesn't work, you can type `Ctrl-C` again to stop the cameras. This is harsher than Abort; manifest rows are not added, log is not closed. Data stranded in the **Temp Folder** will need to be rescued by hand.
 
 * If you close the terminal window, the cameras will stop running immediately without waiting for processes to complete. This is worse than `Ctrl-C`. Not recommended. Nevertheless if you do this by mistake, you can restart the cameras normally after moving or renaming the **Temp Folder**.
+
+* If the Mac refuses to eject the Save Drive after a run ("in use"), open a terminal and type `diskutil unmount /Volumes/data`; if it refuses, it names the process holding the drive. If that process is `mds_stores`, Spotlight is indexing the files just written: turn indexing off for the drive (`sudo mdutil -i off /Volumes/data`), wait a minute, and try again. If nothing else is writing to the drive, `diskutil unmount force /Volumes/data` is safe as a last resort. Spotlight should have been turned off for every Save Drive during set-up; each physical drive carries its own setting.
