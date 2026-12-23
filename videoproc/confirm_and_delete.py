@@ -181,7 +181,8 @@ def delete_sources(
     only when a file of its name and size sits beside the destination clip: a clip
     compressed before frame-time files were copied, or whose copy failed, has no copy there,
     and the raw file is then the only one and is left in place with a line saying so. It is
-    never deleted without its clip. Returns the number of files deleted."""
+    never deleted without its clip. Returns the number of clips deleted (their frame-time
+    files are not counted)."""
     print(f"\nAbout to permanently delete {len(deletable)} verified source file(s) under {short(source_root)}")
     try:
         answer = input("Type DELETE to proceed, anything else to abort: ")
@@ -191,9 +192,11 @@ def delete_sources(
         print("Aborted; nothing deleted.")
         return 0
 
+    print(f"Deleting {len(deletable)} clip(s) and their frame-time files from {short(source_root)} ...", flush=True)
     deletion_log = run_dir / "deletion_log.csv"
     is_new = not deletion_log.exists()
     n_deleted = 0
+    n_clips = 0
     with open(deletion_log, "a", newline="") as f:
         writer = csv.writer(f)
         if is_new:
@@ -204,6 +207,7 @@ def delete_sources(
             writer.writerow([src, dst, size, datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
             f.flush()
             n_deleted += 1
+            n_clips += 1
             sidecar = src.with_name(frame_times_filename(src.name))
             if sidecar.is_file():
                 copy = dst.with_name(sidecar.name)
@@ -215,11 +219,11 @@ def delete_sources(
                     n_deleted += 1
                 else:
                     print(f"    {short(sidecar)} left in place: no copy of its name and size beside the destination clip")
-    print(f"Deleted {n_deleted} file(s); record in {short(deletion_log)}")
+    print(f"Deleted {n_clips} clip(s) and {n_deleted - n_clips} frame-time file(s); record in {short(deletion_log)}")
     n_folders = remove_emptied_folders(source_root, {src.parent for src, _ in deletable})
     if n_folders:
         print(f"Removed {n_folders} source folder(s) left empty")
-    return n_deleted
+    return n_clips
 
 
 def main(
