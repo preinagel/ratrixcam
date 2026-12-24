@@ -261,7 +261,7 @@ def compress(
         run_dir = compress_drive.main(
             input=root, output=destination, manifest=run.manifests,
             studyname=run_studyname, subject_prefix=run_prefix,
-            call_note=f"processing the manifests of ratrixcam run {run.run_id} (via process_ratrixcam_output.py compress)",
+            call_note=f"Call: python3 {' '.join(sys.argv)}\nprocessing the manifests of ratrixcam run {run.run_id} (via process_ratrixcam_output.py compress)",
             **options,  # pyright: ignore[reportAny]  # argparse hands back Any
         )
         if run_dir is None:
@@ -519,7 +519,7 @@ def confirm(
         outcome = confirm_and_delete.main(
             source=root, destination=destination, manifest=run.manifests,
             studyname=run_studyname, subject_prefix=run_prefix,
-            call_note=f"processing the manifests of ratrixcam run {run.run_id} (via process_ratrixcam_output.py confirm)",
+            call_note=f"Call: python3 {' '.join(sys.argv)}\nprocessing the manifests of ratrixcam run {run.run_id} (via process_ratrixcam_output.py confirm)",
             **options,  # pyright: ignore[reportAny]  # argparse hands back Any
         )
         if outcome is None:

@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import csv
 import io
+import json
 import shutil
 import subprocess
 import sys
@@ -200,6 +201,11 @@ def start_terminal_log(log_path: Path) -> io.TextIOWrapper:
     sys.stderr = TeeStream(terminal_err, log_file)
     return log_file
 
+def write_settings(run_metadata_dir: Path, settings: dict[str, object]) -> None:
+    """The settings the run is processed with, saved as settings.json in its metadata folder."""
+    with open(run_metadata_dir / "settings.json", "w") as f:
+        json.dump(settings, f, indent=2, default=str)
+        _ = f.write("\n")
 
 # a dropped network mount commonly makes exists() hang on a stale handle rather than
 # raise -- bound the check with a timeout via a worker thread so a hang can't block the
@@ -459,6 +465,27 @@ def main(
     print(f"source root      {input.resolve()}")
     print(f"destination root {output.resolve()}")
 
+    # save the settings to json file
+    write_settings(run_metadata_dir, {
+        "run_id": run_id,
+        "code_version": code_version(),
+        "call": f"python3 {' '.join(sys.argv)}",
+        "input": input.resolve(),
+        "output": output.resolve(),
+        "manifest": [str(m) for m in manifest],
+        "studyname": studyname,
+        "subject_prefix": subject_prefix,
+        "motion_detection": motion_detection,
+        "motion_percentile": motion_percentile,
+        "motion_threshold": motion_threshold,
+        "motion_review": motion_review,
+        "n_threads": n_threads,
+        "compress_spd": compress_spd,
+        "recompress": recompress,
+        "overwrite_raw": overwrite_raw,
+        "overwrite_compressed": overwrite_compressed,
+    })
+
     try:
         # make sure ffmpeg exists as a shell command
         ffmpeg_cmd = shutil.which("ffmpeg")
@@ -550,7 +577,7 @@ def main(
                 print(f"    will attempt to save as {output_path.name}.")
                 output_path.parent.mkdir(parents=True, exist_ok=True)
 
-                # (5) if classify_file returned a decision to copy the file, do so 
+                # (5) if classify_file returned a decision to copy the file, do so
                 #     (e.g.,an already-compressed source is copied as-is unless --recompress)
                 if decision.action == ACTION_COPY:
                     copy_file(input_path, output_path)
