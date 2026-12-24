@@ -30,7 +30,7 @@ from classify import (
     SkipFile,
     classify_file,
 )
-from compress_drive import append_index_row, start_terminal_log
+from compress_drive import append_index_row, start_terminal_log, write_settings
 from manifest import SUMMARY_FILENAME, ManifestError, read_manifests, summarize_by_subject_and_view, write_summary
 from util import build_output_path, code_version, get_codec_nframes, shorten
 
@@ -258,6 +258,22 @@ def main(
     print(f"source root      {source.resolve()}")
     print(f"destination root {destination.resolve()}")
 
+    # save the settings to a json file
+    write_settings(run_dir, {
+        "run_id": run_id,
+        "code_version": code_version(),
+        "call": f"python3 {' '.join(sys.argv)}",
+        "source": source.resolve(),
+        "destination": destination.resolve(),
+        "manifest": [str(m) for m in manifest],
+        "studyname": studyname,
+        "subject_prefix": subject_prefix,
+        "min_age_hours": min_age_hours,
+        "decode": decode,
+        "delete": delete,
+        "delete_partial": delete_partial,
+    })
+
     try:
         if decode and shutil.which("ffmpeg") is None:
             print("Cannot find ffmpeg (needed for --decode)!")
@@ -299,8 +315,11 @@ def main(
                 if not input_path.is_file():
                     # nothing to delete; the row records whether the destination has the clip
                     row["destination_codec"], _ = get_codec_nframes(output_path) if output_path.is_file() else (None, None)
-                    archived = "destination copy present" if row["destination_codec"] else "no destination copy"
-                    raise SkipFile(STATUS_MISSING_SOURCE, f"listed in the manifest but not found at the source; {archived}", action_item=True)
+                    if row["destination_codec"]:
+                        # expected after an earlier --delete: archived and gone, counted in the summary only
+                        raise SkipFile(STATUS_MISSING_SOURCE, "listed in the manifest but not found at the source; destination copy present")
+                    raise SkipFile(STATUS_MISSING_SOURCE, "listed in the manifest but not found at the source; no destination copy", action_item=True)
+
                 if source_resolved in output_path.resolve().parents:
                     raise SkipFile(
                         STATUS_ERROR, "computed destination path lies inside the source folder", action_item=True
@@ -337,12 +356,13 @@ def main(
                         action_item=True,
                     )
                 row.update(status=STATUS_ALREADY_DONE, skipped_reason=str(decision.skip), deletable=True)
-
             except SkipFile as s:
                 mark_skipped(row, s)
+                if s.status == STATUS_MISSING_SOURCE and row["destination_codec"]:
+                    continue  # archived and gone: expected, not reported per clip
                 label = "FLAGGED" if s.action_item else "NOT DELETABLE"
                 print(f"    {label} {short(input_path)}: {s}")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  # one bad clip must not end the run; the error is recorded on its row
                 row.update(status=STATUS_ERROR, action_item=True, error=str(e), deletable=False)
                 print(f"    ERROR {short(input_path)}: {e}")
 
