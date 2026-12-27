@@ -252,3 +252,20 @@ def test_the_frame_handed_to_the_writer_carries_the_overlay():
     server.write_frame(cast(cv2.VideoWriter, cast(object, Writer())), frame, params, datetime(2026, 1, 2, 3, 4, 5), "text")
     assert len(written) == 1 and written[0] is frame
     assert bool(frame.any())  # the text, anti-aliased, is the only thing on it
+
+
+@pytest.mark.parametrize(("width", "height", "expected"), [(640, 480, 1), (1920, 1080, 2)])
+def test_the_overlay_strokes_thicken_with_the_frame_height(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, width: int, height: int, expected: int):
+    used: list[int] = []
+
+    def fake_put_text(frame: object, *_args: object, thickness: int, lineType: int) -> object:
+        _ = lineType
+        used.append(thickness)
+        return frame
+
+    monkeypatch.setattr("ratrixcam_server.cv2.putText", fake_put_text)
+    params = server.CameraParams(name="subj001_cam1", width=width, height=height, fps=30, cam_exposure=0.0, crf=25)
+    frame: npt.NDArray[np.uint8] = np.zeros((height, width, 3), dtype=np.uint8)
+    writer = FakeWriter(str(tmp_path / "clip.mp4"), 0, 30.0, (width, height))
+    server.write_frame(cast(cv2.VideoWriter, cast(object, writer)), frame, params, datetime(2026, 1, 2, 3, 4, 5), "text")
+    assert used == [expected] * 3  # the label, the date and the time
