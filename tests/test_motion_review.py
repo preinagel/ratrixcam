@@ -3,6 +3,7 @@ a sampled frame at the threshold, which clips keep a motion time series, and the
 scored frame a clip is judged on."""
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -156,6 +157,66 @@ def test_copied_clip_is_not_scored_and_has_no_timeseries_row(tmp_path, clips, ex
     run_dir = latest_run_dir(dest_root, "compression_")
     assert read_log(run_dir)[fname(MOVING)]["status"] == "copied"
     assert set(_series(run_dir)) == {fname(STATIC)}
+
+
+SIDECAR_HEADER = "frame,arrived,waited_s,worked_s,kind\n"
+# 0-based; the sampled frames are 9, 19, ...: 99, 199 and 299 are sampled, 98 and 100 are not
+FILLERS = {98: "duplicate", 99: "blank", 100: "blank", 199: "blank", 299: "duplicate"}
+
+
+def _sidecar_text(n_frames=900):
+    rows = [f"{i},2025-01-01 10:01:00.000000,0.0330,0.0010,{FILLERS.get(i, 'frame')}\n" for i in range(n_frames)]
+    return SIDECAR_HEADER + "".join(rows)
+
+
+def _run_static(tmp_path, clips, sidecar_text):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    clip = place_clip(clips["R30_static"], source_root, STATIC)
+    if sidecar_text is not None:
+        _ = clip.with_name(clip.stem + "_frames.csv").write_text(sidecar_text)
+    result = run_compress_drive(source_root, dest_root, extra_args=ARGS)
+    assert result.returncode == 0, result.stderr
+    run_dir = latest_run_dir(dest_root, "compression_")
+    return result, read_log(run_dir)[fname(STATIC)], _series(run_dir)[fname(STATIC)]
+
+
+def test_sampled_filler_frames_are_not_scored(tmp_path, clips):
+    result, row, values = _run_static(tmp_path, clips, _sidecar_text())
+    assert len(values) == 87
+    # value i is frame 39 + 10 * i: frames 99, 199 and 299 are values 6, 16 and 26
+    assert [i for i, value in enumerate(values) if math.isnan(value)] == [6, 16, 26]
+    scored = [value for value in values if not math.isnan(value)]
+    assert float(row["motion_max"]) == pytest.approx(max(scored), rel=1e-3)
+    assert not math.isnan(float(row["motion_perc"]))
+    assert row["filler_frames_skipped"] == "3"
+    assert "3 sampled filler frame(s) not scored" in result.stdout
+    assert "WARNING: frame-time file not read" not in result.stdout
+
+
+def test_without_a_frame_time_file_every_sampled_frame_is_scored(tmp_path, clips):
+    result, row, values = _run_static(tmp_path, clips, None)
+    assert len(values) == 87
+    assert row["filler_frames_skipped"] == "0"
+    assert "filler frame" not in result.stdout
+
+
+def test_unreadable_frame_time_file_is_a_warning_and_the_clip_is_scored_fully(tmp_path, clips):
+    bad_row = "not_a_number,2025-01-01 10:01:00.000000,0.0330,0.0010,blank\n"
+    result, row, values = _run_static(tmp_path, clips, _sidecar_text() + bad_row)
+    assert "WARNING: frame-time file not read" in result.stdout
+    assert len(values) == 87
+    assert row["status"] == "compressed" and row["filler_frames_skipped"] == "0"
+
+
+def test_motion_detection_off_leaves_the_filler_column_blank(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    clip = place_clip(clips["R30_static"], source_root, STATIC)
+    _ = clip.with_name(clip.stem + "_frames.csv").write_text(_sidecar_text())
+    result = run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4"])
+    assert result.returncode == 0, result.stderr
+    assert read_log(latest_run_dir(dest_root, "compression_"))[fname(STATIC)]["filler_frames_skipped"] == ""
 
 
 def test_motion_detection_off_writes_no_timeseries(tmp_path, clips):

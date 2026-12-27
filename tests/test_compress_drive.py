@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from helpers import (
@@ -21,8 +22,10 @@ from helpers import (
 sys.path.insert(0, str(VIDEOPROC_DIR))
 if TYPE_CHECKING:  # the real module for the checker; at run time the suite skips without OpenCV
     import compress_drive
+    import detect_motion
 else:
     compress_drive = pytest.importorskip("compress_drive", exc_type=ImportError)
+    detect_motion = pytest.importorskip("detect_motion", exc_type=ImportError)
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +264,66 @@ def test_motion_is_judged_on_the_kth_highest_frame_not_an_interpolation(monkeypa
     assert motion is not None
     assert motion.motion_perc < 0.0019  # the interpolated percentile falls between the top two
     assert motion.motion_k == k and motion.found_motion is found
+
+
+class FramesCapture:
+    """A stand-in for cv2.VideoCapture: 60 identical grey frames but for a black one at
+    0-based frame 49, which is one of the sampled frames."""
+
+    def __init__(self, _path):
+        self.frames: list[npt.NDArray[np.uint8]] = [np.full((90, 120, 3), 0 if i == 49 else 128, dtype=np.uint8) for i in range(60)]
+
+    def read(self):
+        return (True, self.frames.pop(0)) if self.frames else (False, None)
+
+    def release(self):
+        pass
+
+
+def test_a_skipped_frame_is_not_scored_and_keeps_its_place_as_nan(monkeypatch):
+    monkeypatch.setattr("detect_motion.cv.VideoCapture", FramesCapture)
+    motion_scores = detect_motion.motion_scores
+
+    every = motion_scores("clip.mp4", False)
+    assert isinstance(every, np.ndarray)
+    assert every.tolist() == [0.0, 1.0, 0.0]  # sampled frames 39, 49 (black) and 59
+
+    result = motion_scores("clip.mp4", False, skip_frames={49, 50}, return_skipped=True)
+    assert isinstance(result, tuple) and len(result) == 2
+    np.testing.assert_array_equal(result[0], [0.0, np.nan, 0.0])  # the model never saw black
+    assert result[1] == 1  # 50 is not a sampled frame
+
+    warm_up = motion_scores("clip.mp4", False, skip_frames={9}, return_skipped=True)
+    assert isinstance(warm_up, tuple) and len(warm_up) == 2
+    assert len(warm_up[0]) == 3 and warm_up[1] == 1  # no score, so no place to hold
+
+    with_peak = motion_scores("clip.mp4", False, return_peak=True, skip_frames={49}, return_skipped=True)
+    assert isinstance(with_peak, tuple) and len(with_peak) == 4
+    assert with_peak[2] == 39 and with_peak[3] == 1
+
+
+def test_statistics_are_taken_over_the_scored_frames_only(monkeypatch):
+    scores = np.array([0.0, np.nan, 0.001, 0.003, np.nan, 0.002])
+    monkeypatch.setattr("detect_motion.motion_scores", lambda *a, **kw: (scores, None, None, 2))
+    motion = compress_drive.run_motion_detection(Path("clip.mp4"), 50, 0.0015, 2, skip_frames={1})
+    assert motion is not None
+    assert motion.motion_perc == pytest.approx(0.0015) and motion.motion_max == 0.003
+    assert motion.n_frames_over_threshold == 2 and motion.fract_frames_exceeding == 0.5
+    assert motion.motion_k == 2 and motion.found_motion is True  # the 2nd highest is 0.002
+    assert len(motion.motion_by_frame) == 6 and motion.filler_frames_skipped == 2
+
+    scores = np.array([np.nan, np.nan])
+    assert compress_drive.run_motion_detection(Path("clip.mp4"), 50, 0.0015, skip_frames={1}) is None
+
+
+def test_filler_frames_are_the_duplicate_and_blank_rows_and_a_cut_off_last_line_is_ignored(tmp_path, capsys):
+    clip = tmp_path / "clip.mp4"
+    assert compress_drive.read_filler_frames(clip) is None
+    _ = (tmp_path / "clip_frames.csv").write_text(
+        "frame,arrived,waited_s,worked_s,kind\n0,t,0,0,frame\n1,t,0,0,duplicate\n2,t,0,0,blank\n3,t,0"
+    )
+    assert compress_drive.read_filler_frames(clip) == {1, 2}
+    assert capsys.readouterr().out == ""
 
 
 def test_listed_file_missing_at_source_is_flagged(tmp_path, clips):

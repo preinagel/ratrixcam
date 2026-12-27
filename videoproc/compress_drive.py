@@ -152,6 +152,8 @@ def append_motion_timeseries(path: Path, clip_filename: str, motion_by_frame: de
     found_motion/motion_perc summary in the per-file log. detect_motion.py scores every
     SAMPLE_EVERY-th frame after the first N_FRAMES_TO_SKIP, so value i is the score of 0-based
     frame N_FRAMES_TO_SKIP + SAMPLE_EVERY*(i+1) - 1, the numbering peak_frame_number uses.
+    A sampled filler frame (see read_filler_frames) is not scored: its value is written as
+    nan, so every value keeps its position.
     Read back with `[float(x) for x in row['motion_values'].split()]`."""
     is_new = not path.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -317,49 +319,104 @@ class MotionResult:
     peak_frame: MatLike | None
     peak_frame_number: int | None
     motion_k: int  # the clip is judged on its motion_k-th highest scored frame
+    filler_frames_skipped: int = 0  # sampled frames left unscored as filler
 
 
 class CompressionLogger(Logger):
     """The compression log: the shared columns, then those of this tool alone."""
 
     motion_k: int | None = None
+    filler_frames_skipped: int | None = None
 
     def __init__(self, log_path: Path, action_items_path: Path):
-        super().__init__(log_path, action_items_path, [*LOG_FIELDS, "motion_k"])
+        super().__init__(log_path, action_items_path, [*LOG_FIELDS, "motion_k", "filler_frames_skipped"])
+
+
+FILLER_KINDS = ("duplicate", "blank")  # frame-time file kinds of the recorder's hole fillers
+
+
+def read_filler_frames(input_path: Path) -> set[int] | None:
+    """The 0-based numbers of the clip's filler frames, from the frame-time file beside
+    it. None where there is no such file, or (after a warning) where it cannot be read.
+    A last line without its line ending was cut off in writing and is ignored."""
+    sidecar = input_path.with_name(frame_times_filename(input_path.name))
+    if not sidecar.is_file():
+        return None
+    try:
+        with open(sidecar, newline="") as f:
+            lines = f.readlines()
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            del lines[-1]
+        reader = csv.DictReader(lines)
+        if not {"frame", "kind"} <= set(reader.fieldnames or []):
+            raise ValueError("no frame and kind columns")
+        filler: set[int] = set()
+        for row in reader:
+            kind = cast("str | None", row["kind"])  # None where the row is short
+            if kind is None:
+                raise ValueError(f"line {reader.line_num} is incomplete")
+            if kind in FILLER_KINDS:
+                filler.add(int(row["frame"]))
+    except (OSError, ValueError, csv.Error) as e:
+        print(f"    WARNING: frame-time file not read, filler frames are scored ({e})")
+        return None
+    return filler
 
 
 def run_motion_detection(
-    input_path: Path, motion_percentile: float, motion_threshold: float, motion_min_frames: int = 1
+    input_path: Path,
+    motion_percentile: float,
+    motion_threshold: float,
+    motion_min_frames: int = 1,
+    skip_frames: set[int] | None = None,
 ) -> MotionResult | None:
     """Motion detection on one clip. None when the clip has too few frames to score.
 
     The clip has motion when its k-th highest scored frame reaches the threshold,
     that is, when at least k scored frames do. k is the number of frames the
     percentile leaves at the top, or motion_min_frames where that is more; it is
-    at least 1 and at most the number of scored frames."""
+    at least 1 and at most the number of scored frames.
+
+    Sampled frames in skip_frames are not scored, and their number is printed
+    where it is not zero. They are nan in motion_by_frame; every statistic, and
+    the count of scored frames, is taken over the other values."""
     try:
         start = time.time()
-        motion_by_frame, peak_frame, peak_frame_number = detect_motion.motion_scores(
-            input_path, play_video=False, return_peak=True
-        )
-        motion_perc = float(np.percentile(motion_by_frame, motion_percentile))
-        over_threshold = motion_by_frame >= motion_threshold
+        n_skipped = 0
+        if skip_frames:
+            motion_by_frame, peak_frame, peak_frame_number, n_skipped = cast(
+                "tuple[detect_motion.Scores, MatLike | None, int | None, int]",
+                detect_motion.motion_scores(
+                    input_path, play_video=False, return_peak=True, skip_frames=skip_frames, return_skipped=True
+                ),
+            )
+        else:
+            motion_by_frame, peak_frame, peak_frame_number = cast(
+                "tuple[detect_motion.Scores, MatLike | None, int | None]",
+                detect_motion.motion_scores(input_path, play_video=False, return_peak=True),
+            )
+        if n_skipped:
+            print(f"    {n_skipped} sampled filler frame(s) not scored")
+        scored = motion_by_frame[~np.isnan(motion_by_frame)]
+        motion_perc = float(np.percentile(scored, motion_percentile))
+        over_threshold = scored >= motion_threshold
         print("     ", float(np.mean(over_threshold)), "of frames reached the motion threshold")
-        n_scored = len(motion_by_frame)
+        n_scored = len(scored)
         k_percentile = round((100 - motion_percentile) / 100 * n_scored)
         motion_k = min(n_scored, max(1, motion_min_frames, k_percentile))
-        kth_highest = float(np.sort(motion_by_frame)[-motion_k])  # pyright: ignore[reportAny]  # numpy yields untyped scalars
+        kth_highest = float(np.sort(scored)[-motion_k])  # pyright: ignore[reportAny]  # numpy yields untyped scalars
         return MotionResult(
             motion_perc,
             kth_highest >= motion_threshold,  # a Python bool: the caller tests `is False`
             time.time() - start,
             float(np.mean(over_threshold)),
             motion_by_frame,
-            float(motion_by_frame.max()),  # pyright: ignore[reportAny]  # numpy reductions are untyped
+            float(scored.max()),  # pyright: ignore[reportAny]  # numpy reductions are untyped
             int(over_threshold.sum()),  # pyright: ignore[reportAny]  # numpy reductions are untyped
             peak_frame,
             peak_frame_number,
             motion_k,
+            n_skipped,
         )
 
     except IndexError:
@@ -644,7 +701,10 @@ def main(
                 # (6) motion detection -- only when requested
                 found_motion = None
                 if motion_detection:
-                    motion = run_motion_detection(input_path, motion_percentile, motion_threshold, motion_min_frames)
+                    motion = run_motion_detection(
+                        input_path, motion_percentile, motion_threshold, motion_min_frames,
+                        skip_frames=read_filler_frames(input_path),
+                    )
                     # too few frames to score: treated as motion, i.e. the conservative encoding
                     found_motion = True if motion is None else motion.found_motion
                     if motion is not None:
@@ -655,6 +715,7 @@ def main(
                         logger.motion_max = motion.motion_max
                         logger.n_frames_over_threshold = motion.n_frames_over_threshold
                         logger.motion_k = motion.motion_k
+                        logger.filler_frames_skipped = motion.filler_frames_skipped
                         if motion_review and not motion.found_motion:
                             n_no_motion += 1
                             assert motion.peak_frame is not None and motion.peak_frame_number is not None  # return_peak=True

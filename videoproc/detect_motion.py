@@ -27,11 +27,20 @@ OPENING_KERNEL = (3, 3)
 
 
 def motion_scores(
-    path: Path | str, play_video: bool, return_peak: bool = False
-) -> Scores | tuple[Scores, MatLike | None, int | None]:
+    path: Path | str,
+    play_video: bool,
+    return_peak: bool = False,
+    skip_frames: set[int] | None = None,
+    return_skipped: bool = False,
+) -> Scores | tuple[Scores, MatLike | None, int | None] | tuple[Scores, int] | tuple[Scores, MatLike | None, int | None, int]:
     """Per-sampled-frame motion scores for a clip. With return_peak, also returns the
     full-resolution frame that scored highest and its 0-based frame number, for a still
-    image of the moment most likely to show an animal."""
+    image of the moment most likely to show an animal.
+
+    A sampled frame whose 0-based number is in skip_frames is neither scored nor fed
+    to the background model; its place in the scores holds nan, so that every score
+    keeps its position. With return_skipped, the number of sampled frames so
+    skipped is returned as one more value, after the others."""
     cap = cv.VideoCapture(str(path))
 
     background_model = cv.createBackgroundSubtractorMOG2(
@@ -41,6 +50,7 @@ def motion_scores(
 
     motion_by_frame: list[float] = []
     frames_read = 0
+    n_skipped = 0
     peak_value, peak_frame, peak_frame_number = -1.0, None, None
     peak_frame: MatLike | None
     peak_frame_number: int | None
@@ -53,6 +63,13 @@ def motion_scores(
         frames_read += 1
 
         if frames_read % SAMPLE_EVERY != 0:
+            continue
+
+        if skip_frames is not None and frames_read - 1 in skip_frames:
+            n_skipped += 1
+            # the first frames have no score, so no place to hold
+            if frames_read > N_FRAMES_TO_SKIP:
+                motion_by_frame.append(np.nan)
             continue
 
         full_frame = frame
@@ -82,7 +99,11 @@ def motion_scores(
 
     scores = np.asarray(motion_by_frame, dtype=np.float64)
     if return_peak:
+        if return_skipped:
+            return scores, peak_frame, peak_frame_number, n_skipped
         return scores, peak_frame, peak_frame_number
+    if return_skipped:
+        return scores, n_skipped
     return scores
 
 
