@@ -2,13 +2,16 @@
 source/destination tree. run1/run2/run3 are the three sequential runs described in the
 test brief; each test function checks one outcome from the already-completed run."""
 
+import json
 import os
 import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -286,20 +289,23 @@ def test_a_skipped_frame_is_not_scored_and_keeps_its_place_as_nan(monkeypatch):
     monkeypatch.setattr("detect_motion.cv.VideoCapture", FramesCapture)
     motion_scores = detect_motion.motion_scores
 
-    every = motion_scores("clip.mp4", False)
+    # the strip rule is off in these calls, so the whole frame counts
+    every = motion_scores("clip.mp4", False, overlay_strip=None)
     assert isinstance(every, np.ndarray)
     assert every.tolist() == [0.0, 1.0, 0.0]  # sampled frames 39, 49 (black) and 59
 
-    result = motion_scores("clip.mp4", False, skip_frames={49, 50}, return_skipped=True)
+    result = motion_scores("clip.mp4", False, skip_frames={49, 50}, return_skipped=True, overlay_strip=None)
     assert isinstance(result, tuple) and len(result) == 2
     np.testing.assert_array_equal(result[0], [0.0, np.nan, 0.0])  # the model never saw black
     assert result[1] == 1  # 50 is not a sampled frame
 
-    warm_up = motion_scores("clip.mp4", False, skip_frames={9}, return_skipped=True)
+    warm_up = motion_scores("clip.mp4", False, skip_frames={9}, return_skipped=True, overlay_strip=None)
     assert isinstance(warm_up, tuple) and len(warm_up) == 2
     assert len(warm_up[0]) == 3 and warm_up[1] == 1  # no score, so no place to hold
 
-    with_peak = motion_scores("clip.mp4", False, return_peak=True, skip_frames={49}, return_skipped=True)
+    with_peak = motion_scores(
+        "clip.mp4", False, return_peak=True, skip_frames={49}, return_skipped=True, overlay_strip=None
+    )
     assert isinstance(with_peak, tuple) and len(with_peak) == 4
     assert with_peak[2] == 39 and with_peak[3] == 1
 
@@ -409,6 +415,112 @@ def test_motion_detection_off_leaves_the_brightness_columns_blank(tmp_path, clip
     assert "brightness statistics" not in result.stdout
     row = read_log(latest_run_dir(dest_root, "compression_"))[fname("10-00-00")]
     assert [row[name] for name in BRIGHTNESS_COLUMNS] == [""] * 5
+
+
+def one_change(top: int, bottom: int) -> list[npt.NDArray[np.uint8]]:
+    """60 grey frames of which frame 49, a sampled one, is black in the given rows."""
+    frames = [np.full((90, 120, 3), 128, dtype=np.uint8) for _ in range(60)]
+    frames[49][top:bottom] = 0
+    return frames
+
+
+def scored(
+    monkeypatch,
+    frames: list[npt.NDArray[np.uint8]],
+    overlay_strip: float | None = 0.91,
+    brightness: "list[detect_motion.Brightness] | None" = None,
+) -> list[float]:
+    monkeypatch.setattr("detect_motion.cv.VideoCapture", grey_capture(frames))
+    scores = detect_motion.motion_scores("clip.mp4", False, overlay_strip=overlay_strip, brightness=brightness)
+    assert isinstance(scores, np.ndarray)
+    return cast("list[float]", scores.tolist())
+
+
+def test_a_change_inside_the_overlay_strip_is_counted_only_with_the_strip_off(monkeypatch):
+    frames = one_change(84, 90)  # the strip of a 90-row frame starts at row 81
+    monkeypatch.setattr("detect_motion.cv.VideoCapture", grey_capture(frames))
+    default = detect_motion.motion_scores("clip.mp4", False)
+    assert isinstance(default, np.ndarray) and not default.any()
+    assert scored(monkeypatch, frames, overlay_strip=None)[1] > 0
+
+
+def test_a_change_above_the_overlay_strip_scores_the_same_with_and_without_it(monkeypatch):
+    frames = one_change(30, 60)
+    with_strip = scored(monkeypatch, frames)
+    assert with_strip[1] > 0
+    assert with_strip == scored(monkeypatch, frames, overlay_strip=None)
+
+
+def test_the_brightness_takes_the_whole_frame_the_overlay_strip_included(monkeypatch):
+    with_strip: list[detect_motion.Brightness] = []
+    without: list[detect_motion.Brightness] = []
+    _ = scored(monkeypatch, one_change(84, 90), brightness=with_strip)
+    _ = scored(monkeypatch, one_change(84, 90), overlay_strip=None, brightness=without)
+    assert with_strip == without and with_strip[0].bottom_pile_up_share > 0
+
+
+def test_the_recorders_running_clock_is_not_counted(monkeypatch):
+    # at 800x600 the running clock survives the reduction and the opening
+    width, height = 800, 600
+    if TYPE_CHECKING:
+        import ratrixcam_server as server
+    else:
+        server = pytest.importorskip("ratrixcam_server", exc_type=ImportError)
+    frames: list[npt.NDArray[np.uint8]] = []
+    writer = SimpleNamespace(write=frames.append)
+    params = SimpleNamespace(width=width, height=height)
+    for i in range(100):
+        stamp = datetime(2025, 1, 1, 12, 0, i % 60, i * 9973 % 1_000_000)
+        frame = np.full((height, width, 3), 128, dtype=np.uint8)
+        # stand-ins with the only members write_frame uses
+        server.write_frame(writer, frame, params, stamp, "cam1 Study")  # pyright: ignore[reportArgumentType]
+
+    assert not any(scored(monkeypatch, frames))
+    assert any(scored(monkeypatch, frames, overlay_strip=None))
+
+
+@pytest.mark.parametrize(
+    "extra, setting, printed",
+    [
+        ([], 0.91, "overlay strip from 0.91 of the height not counted"),
+        (["--overlay_strip", "0.8"], 0.8, "overlay strip from 0.8 of the height not counted"),
+        (["--overlay_strip", "-1"], None, "overlay strip off"),
+        (["--overlay_strip", "none"], None, "overlay strip off"),
+    ],
+)
+def test_the_overlay_strip_of_a_run_is_saved_and_printed(tmp_path, clips, extra, setting, printed):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["C30"], source_root, "10-00-00")
+    result = run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4", "--motion_detection", *extra])
+    assert result.returncode == 0, result.stderr
+    assert printed in result.stdout
+    run_dir = latest_run_dir(dest_root, "compression_")
+    assert json.loads((run_dir / "settings.json").read_text())["overlay_strip"] == setting
+
+
+@pytest.mark.parametrize("given, passed", [(None, 0.91), (-1.0, None), (0.5, 0.5)])
+def test_a_run_passes_its_overlay_strip_to_the_scoring(tmp_path, clips, monkeypatch, given, passed):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["R30"], source_root, "10-00-00")
+    seen: list[float | None] = []
+
+    def scores(*_args, **kwargs):
+        seen.append(kwargs["overlay_strip"])
+        return np.array([0.0]), np.zeros((90, 120, 3), dtype=np.uint8), 39
+
+    monkeypatch.setattr("detect_motion.motion_scores", scores)
+    options = {} if given is None else {"overlay_strip": given}
+    _ = compress_drive.main(
+        input=source_root, output=dest_root, manifest=[manifest_path(source_root)],
+        studyname=STUDYNAME, subject_prefix=SUBJECT_PREFIX,
+        motion_percentile=99.9, motion_threshold=0.0, n_threads=4,
+        compress_spd="veryfast", recompress=False,
+        overwrite_raw=False, overwrite_compressed=False,
+        motion_detection=True, motion_review=False, **options,
+    )
+    assert seen == [passed]
 
 
 def test_filler_frames_are_the_duplicate_and_blank_rows_and_a_cut_off_last_line_is_ignored(tmp_path, capsys):

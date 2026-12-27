@@ -73,6 +73,7 @@ RESIZE_DIVISOR = 3  # frame dimensions divided by this before analysis
 MOG2_HISTORY = 600  # number of frames that affect the background model
 MOG2_VAR_THRESHOLD = 16  # sensitivity threshold
 OPENING_KERNEL = (3, 3)
+OVERLAY_STRIP = 0.91  # the recorder's upper text line starts at about 0.917
 
 
 def motion_scores(
@@ -82,6 +83,7 @@ def motion_scores(
     skip_frames: set[int] | None = None,
     return_skipped: bool = False,
     brightness: list[Brightness] | None = None,
+    overlay_strip: float | None = OVERLAY_STRIP,
 ) -> Scores | tuple[Scores, MatLike | None, int | None] | tuple[Scores, int] | tuple[Scores, MatLike | None, int | None, int]:
     """Per-sampled-frame motion scores for a clip. With return_peak, also returns the
     full-resolution frame that scored highest and its 0-based frame number, for a still
@@ -93,7 +95,11 @@ def motion_scores(
     skipped is returned as one more value, after the others.
 
     Given a list as brightness, the clip's Brightness over the scored frames is
-    appended to it (nothing where no frame is scored); the return is unchanged."""
+    appended to it (nothing where no frame is scored); the return is unchanged.
+
+    Motion is not counted in the rows of the mask from overlay_strip (a share of
+    the height, from the top) to the bottom, where the recorder burns its text;
+    None counts every row. The model and the still take the whole frame."""
     cap = cv.VideoCapture(str(path))
 
     background_model = cv.createBackgroundSubtractorMOG2(
@@ -143,7 +149,10 @@ def motion_scores(
         # (2) morphological opening to remove noise
         fg_mask_filt = cv.morphologyEx(fg_mask, cv.MORPH_OPEN, kernel)
 
-        # (3) the score: the fraction of the mask that moved
+        # (3) the score: the fraction of the mask that moved, the text strip
+        # left out of the moving pixels
+        if overlay_strip is not None:
+            fg_mask_filt[round(overlay_strip * len(fg_mask_filt)):] = 0
         value = cv.countNonZero(fg_mask_filt) / fg_mask_filt.size
         motion_by_frame.append(value)
         if return_peak and value > peak_value:
