@@ -817,6 +817,8 @@ def run(
                 current_datetime,
                 FrameTimes(os.path.join(temp_dir, frame_times_filename(current_file_name))),
             )
+            if not writer_state.writer.isOpened():
+                print(f"WARNING: {os.path.join(temp_dir, current_file_name)}: could not open the clip for writing")
             print(f"Cam_server: Camera {params.name} will now stream to {current_file_name}")
         else:
             gap = now - slot_time

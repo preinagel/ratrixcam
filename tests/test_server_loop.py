@@ -49,6 +49,9 @@ class FakeWriter:
     def frames(self) -> int:
         return len(self.written)
 
+    def isOpened(self) -> bool:
+        return True
+
     def write(self, frame: npt.NDArray[np.uint8]) -> None:
         self.written.append(frame.copy())
 
@@ -237,6 +240,26 @@ def test_a_camera_without_an_entry_is_said_and_measured_instead(monkeypatch: pyt
     assert "WARNING: camera subj001_cam1 has no calibration for 640x480 at 30 fps" in out
     assert "fps, measured at launch" in out
     assert writers and all(48 < w.fps < 52 for w in writers)
+
+
+def test_a_clip_whose_writer_did_not_open_is_reported_once_and_the_loop_goes_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    def not_opened(_writer: FakeWriter) -> bool:
+        return False
+
+    monkeypatch.setattr(FakeWriter, "isOpened", not_opened)
+    _, writers = run_server(monkeypatch, tmp_path, frames=270)
+    out = capsys.readouterr().out
+    assert len(writers) >= 2  # the loop went on to the next clip
+    assert out.count("could not open the clip for writing") == len(writers)
+    for w in writers:
+        assert out.count(f"WARNING: {w.path}: could not open the clip for writing\n") == 1
+        assert w.frames > 0  # the frames are still handed to the writer
+    assert "shutdown complete" in out
+
+
+def test_a_clip_whose_writer_opened_is_not_reported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    _, writers = run_server(monkeypatch, tmp_path, frames=190)
+    assert writers and "could not open the clip" not in capsys.readouterr().out
 
 
 def test_the_frame_handed_to_the_writer_carries_the_overlay():
