@@ -597,8 +597,13 @@ if __name__ == "__main__":
         if confirm_and_delete.destination_inside_source(root_folder, destination_root / "videoproc_run_metadata"):
             raise ValueError("the run-metadata folder under destination would lie inside the root folder")
 
+    DEFAULT_NOTES = {  # what a None among the parsed arguments means; resolved by the tools
+        "studyname": "default: each run's config copy",
+        "subject_prefix": "default: each run's config copy",
+        "decode": "default: on with --delete, off otherwise",
+    }
     print(f"\nconfiguration ({command}):")
-    pprint(kwargs, sort_dicts=False)
+    pprint({k: (DEFAULT_NOTES.get(k, "default") if v is None else v) for k, v in kwargs.items()}, sort_dicts=False)  # pyright: ignore[reportAny]  # argparse hands back Any
     _ = input("\n[enter] to continue: ")
     print(f"Call: python3 {' '.join(sys.argv)}")
 
