@@ -5,6 +5,7 @@ import concurrent.futures
 import csv
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -584,6 +585,8 @@ def main(
                 #     (e.g.,an already-compressed source is copied as-is unless --recompress)
                 if decision.action == ACTION_COPY:
                     copy_file(input_path, output_path)
+                    # the deletion age gate reads this time: the copy's, not the source's
+                    os.utime(output_path)
                     logger.status = STATUS_COPIED
                     print("    source already compressed; copied without re-encoding")
                     copy_frame_times(input_path, output_path, logger)

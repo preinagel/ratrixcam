@@ -3,8 +3,10 @@ tree compress_drive's three runs (run1/run2/run3) left behind, after the "prepar
 mutations described in the test brief. Scenario C and the source/destination-nesting checks
 use their own independent, minimal layouts."""
 
+import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -118,6 +120,30 @@ def test_confirm_listed_file_missing_at_source_is_flagged_but_does_not_block_del
     assert "REFUSING" not in result.stdout
     assert not source_path(source_root, "10-00-00").exists()  # the verified clip was deleted anyway
     assert len(read_rows(run_dir / "deletion_log.csv")) == 1
+
+
+def test_confirm_copied_clip_ages_from_the_copy_under_the_default_min_age(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    source = place_clip(clips["C30"], source_root, "10-00-00")
+    days_ago = time.time() - 5 * 24 * 3600
+    os.utime(source, (days_ago, days_ago))
+    assert run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4"]).returncode == 0
+
+    def inspect() -> dict[str, str]:
+        result = run_confirm_and_delete(source_root, dest_root)
+        assert result.returncode == 0, result.stderr
+        return read_log(latest_run_dir(dest_root, "confirm_"))[fname("10-00-00")]
+
+    row = inspect()  # the copy was just made, however old its source
+    assert row["status"] == "too_recent"
+    assert not is_true(row["deletable"])
+
+    past_the_gate = time.time() - 25 * 3600
+    os.utime(dest_path(dest_root, "10-00-00"), (past_the_gate, past_the_gate))
+    row = inspect()
+    assert row["status"] == "already_done"
+    assert is_true(row["deletable"])
 
 
 def test_confirm_a_reports_only_nothing_deleted(confirm_a, cd_prepared):

@@ -2,6 +2,9 @@
 source/destination tree. run1/run2/run3 are the three sequential runs described in the
 test brief; each test function checks one outcome from the already-completed run."""
 
+import os
+import time
+
 from helpers import (
     NEAR_MISS_TIME, STUDYNAME, SUBJECT, T11_DATE, T11_TIME, TIMES,
     add_manifest_row, dest_path, fname, is_true, last_index_row, latest_run_dir, manifest_path,
@@ -20,6 +23,22 @@ def test_run1_raw_with_nothing_at_destination_is_compressed(run1):
 
 def test_run1_compressed_source_is_copied(run1):
     assert run1["log"][fname(TIMES["t02"])]["status"] == "copied"
+
+
+def test_copied_destination_is_dated_by_the_copy_not_the_source(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    source = place_clip(clips["C30"], source_root, "10-00-00")
+    days_ago = time.time() - 5 * 24 * 3600
+    os.utime(source, (days_ago, days_ago))
+
+    started = time.time()
+    result = run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4"])
+    finished = time.time()
+    assert result.returncode == 0, result.stderr
+    assert read_log(latest_run_dir(dest_root, "compression_"))[fname("10-00-00")]["status"] == "copied"
+    mtime = dest_path(dest_root, "10-00-00").stat().st_mtime
+    assert started - 2 <= mtime <= finished + 2  # 2 s: coarse file-system time stamps
 
 
 def test_run1_raw_at_destination_is_flagged(run1):
