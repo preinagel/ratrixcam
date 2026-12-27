@@ -25,6 +25,7 @@ from classify import (
     STATUS_ALREADY_DONE,
     STATUS_DECODE_FAILED,
     STATUS_ERROR,
+    STATUS_COLLISION,
     STATUS_MISSING_SOURCE,
     STATUS_TOO_RECENT,
     SkipFile,
@@ -32,7 +33,7 @@ from classify import (
 )
 from compress_drive import append_index_row, start_terminal_log, write_settings
 from manifest import SUMMARY_FILENAME, ManifestError, read_manifests, summarize_by_subject_and_view, write_summary
-from progress import Progress, run_timing
+from progress import Progress, RepeatedLines, run_timing
 from util import build_output_path, code_version, get_codec_nframes, shorten
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the repo root, where ratrixcam_naming lives
@@ -301,6 +302,7 @@ def main(
         now = time.time()
         source_resolved = source.resolve()
         print(f"checking {len(listed)} listed clip(s); only exceptions are printed")
+        flagged = RepeatedLines(action_items_path.name)
         progress = Progress(len(listed), "check", log=log_file)
         progress.start()
         for i, listed_row in enumerate(listed, 1):
@@ -364,8 +366,16 @@ def main(
                 mark_skipped(row, s)
                 if s.status == STATUS_MISSING_SOURCE and row["destination_codec"]:
                     continue  # archived and gone: expected, not reported per clip
-                label = "FLAGGED" if s.action_item else "NOT DELETABLE"
-                print(f"    {label} {short(input_path)}: {s}")
+                if not s.action_item:
+                    print(f"    NOT DELETABLE {short(input_path)}: {s}")
+                    continue
+                # a reason is what clips share: without this clip's numbers
+                reason = str(s)
+                if s.status == STATUS_TOO_RECENT:
+                    reason = f"destination written less than {min_age_hours} h ago"
+                elif s.status == STATUS_COLLISION:
+                    reason = "destination's frame count differs from the source's; not overwriting"
+                flagged.say(reason, f"    FLAGGED {short(input_path)}: {s}")
             except Exception as e:  # noqa: BLE001  # one bad clip must not end the run; the error is recorded on its row
                 row.update(status=STATUS_ERROR, action_item=True, error=str(e), deletable=False)
                 print(f"    ERROR {short(input_path)}: {e}")
@@ -374,6 +384,8 @@ def main(
 
         progress.close()
         write_rows(rows, log_path, action_items_path)
+        for line in flagged.summary():
+            print(f"    {line}")
         print_summary(rows, len(listed), min_age_hours, False, short(action_items_path))
 
         def print_timing() -> None:
@@ -405,6 +417,7 @@ def main(
         # ---- pass 2: full decode of the candidates ----
         if decode:
             print(f"\ndecoding {len(candidates)} destination file(s) with ffmpeg ...")
+            flagged = RepeatedLines(action_items_path.name)
             progress = Progress(len(candidates), "decode", log=log_file)
             progress.start()
             for i, r in enumerate(candidates, 1):
@@ -418,12 +431,14 @@ def main(
                         error=err[:500],
                         deletable=False,
                     )
-                    print(f"    FLAGGED {short(str(r['input_path']))}: decode failed")
+                    flagged.say("decode failed", f"    FLAGGED {short(str(r['input_path']))}: decode failed")
                 if i % 100 == 0 or i == len(candidates):
                     print(f"    decoded {i}/{len(candidates)}")
                 progress.step()
             progress.close()
             write_rows(rows, log_path, action_items_path)
+            for line in flagged.summary():
+                print(f"    {line}")
             print_summary(rows, len(listed), min_age_hours, True, short(action_items_path))
 
         print_timing()

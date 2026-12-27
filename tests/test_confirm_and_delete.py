@@ -202,6 +202,63 @@ def test_confirm_b_deletes_nothing(confirm_b, cd_prepared):
     assert source_path(source_root, TIMES["t03"]).exists()
 
 
+def minute_times(n: int) -> list[str]:
+    return [f"10-{minute:02d}-00" for minute in range(n)]
+
+
+def test_confirm_prints_five_flagged_lines_of_one_reason_and_counts_the_rest(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    for clip_time in minute_times(8):
+        _ = place_clip(clips["C30"], source_root, clip_time)  # none has a destination copy
+
+    result = run_confirm_and_delete(source_root, dest_root)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    flagged = [line for line in lines if line.startswith("    FLAGGED ")]
+    assert len(flagged) == 5
+    assert all(line.endswith(": nothing at destination") for line in flagged)
+    more = "    3 more file(s): nothing at destination; every one is listed in action_items.csv"
+    assert lines.count(more) == 1
+    assert lines.index(more) < lines.index("==== verification summary ====")
+    assert len(read_rows(latest_run_dir(dest_root, "confirm_") / "action_items.csv")) == 8
+
+
+def test_confirm_counts_too_recent_clips_of_different_ages_as_one_reason(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    for hours, clip_time in enumerate(minute_times(7), 1):
+        _ = place_clip(clips["C30"], source_root, clip_time)
+        copy = dest_path(dest_root, clip_time)
+        place(clips["C30"], copy)
+        written = time.time() - hours * 3600
+        os.utime(copy, (written, written))
+
+    result = run_confirm_and_delete(source_root, dest_root)
+    assert result.returncode == 0, result.stderr
+    flagged = [line for line in result.stdout.splitlines() if line.startswith("    FLAGGED ")]
+    assert len(flagged) == 5 and all("h ago; --min_age_hours is 24.0" in line for line in flagged)
+    assert (
+        "    2 more file(s): destination written less than 24.0 h ago; every one is listed in action_items.csv"
+        in result.stdout.splitlines()
+    )
+
+
+def test_confirm_counts_the_decode_failures_after_the_first_five(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    for clip_time in minute_times(7):
+        _ = place_clip(clips["C30"], source_root, clip_time)
+        place(clips["C30_corrupt"], dest_path(dest_root, clip_time))
+
+    result = run_confirm_and_delete(source_root, dest_root, extra_args=["--min_age_hours", "0", "--decode"])
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert len([line for line in lines if line.startswith("    FLAGGED ") and line.endswith(": decode failed")]) == 5
+    more = "    2 more file(s): decode failed; every one is listed in action_items.csv"
+    assert lines.count(more) == 1
+    assert lines.index(more) > next(i for i, line in enumerate(lines) if line.startswith("decoding "))
+    assert len(read_rows(latest_run_dir(dest_root, "confirm_") / "action_items.csv")) == 7
+
+
 def test_confirm_destination_inside_own_source_is_an_error(tmp_path, clips):
     dest2 = tmp_path / "dest2"
     source_c = dest2 / "subj903"
