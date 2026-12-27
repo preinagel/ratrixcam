@@ -24,8 +24,15 @@ from ratrixcam_utils import Config, not_writable, seconds_until_full, stills_dir
 SCHEMA = 1
 PROBE_INTERVAL = 60  # seconds between write probes of the save drive: a probe creates and removes a file there
 CONSERVATIVE_BELOW_S = 24 * 3600  # the projection switches from the average to the conservative rate under this
-CONSERVATIVE_PERCENTILE = 90  # the clip-size percentile behind the conservative rate
-CLIP_SETTLE_S = 13  # seconds after a clip's start plus its length before it is looked for: the close and the transfer pause
+# the clip-size percentile behind the conservative rate: 90 follows the large
+# clips without the single largest (the lab's choice); nearest rank so that
+# the figure is the size of a real clip, not an interpolation between two
+CONSERVATIVE_PERCENTILE = 90
+# seconds after a clip's start plus its length before it is looked for: the
+# close and the transfer pause; the server's TRANSFER_PAUSE (3 s) plus an
+# unmeasured 10-s allowance for the clock close, the copy and the flush; any
+# similar value would do
+CLIP_SETTLE_S = 13
 
 
 class WriteRateEstimate:

@@ -450,7 +450,9 @@ def inventory_lines(entries: list[CameraInventoryEntry]) -> list[str]:
     """The inventory as lines for the terminal: a header and one row per camera, each row
     the expected index, USB location, vendor and product ids, serial number, name and
     "tested" for a model in TESTED_MODELS. A camera of an unknown model is listed like any
-    other. The note on the index (INVENTORY_NOTE) is left to the inventory program."""
+    other. The note on the index (INVENTORY_NOTE) is left to the inventory program. A row
+    stays within 100 characters so that it fits a terminal line of the usual width (the
+    lab's choice)."""
     lines = [f"Cameras the system reports: {len(entries)}"]
     if not entries:
         return lines + ["  none; if cameras are plugged in, check the cables, the hub's power and the camera permission"]

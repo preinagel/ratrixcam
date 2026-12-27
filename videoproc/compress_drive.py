@@ -61,7 +61,10 @@ CONNECTIVITY_TOTAL_TIMEOUT_HOURS = 10
 
 VIDEO_CODEC = "libx264"
 PIX_FMT = "yuv420p"
-CRF_NO_MOTION = 40  # aggressive compression setting for videos with no motion, if motion detection used
+# aggressive compression for videos with no motion, if motion detection is
+# used: 40 makes them a few percent of a CRF 25 file; inherited from the lab's
+# first videoproc, the exact value not derived
+CRF_NO_MOTION = 40
 GOP_NO_MOTION = 1800  # group of pictures: keyframe interval for aggressive compression of no-motion videos
 
 # motion review: material kept so a no-motion classification can be checked before the raw

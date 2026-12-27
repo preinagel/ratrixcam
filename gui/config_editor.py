@@ -46,6 +46,11 @@ SHIPPED_OPTIONS: dict[str, list[object]] = {
     "subject_prefix": ["subj"],
     "subjID": ["000"],
     "view": [f"cam{n}" for n in range(1, 9)],  # the fresh form's eight views
+    # 600 s = the manual's recommended clip length, balancing trade-offs between
+    # the total number of files, the speed of opening and ease of manipulating
+    # individual clips, the meaningful duration of behavior captured in a clip,
+    # and sufficient granularity of compression decisions. 60 s = the
+    # recommended clip length for rig tests.
     "time_slice": [60, 600],
     "save_path": ["/Volumes/data/"],
     "temp_path": ["/Volumes/temp/ratrixcam/"], #"temp_path": [os.path.expanduser("~/Desktop/temp/")],

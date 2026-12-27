@@ -74,7 +74,8 @@ def run_without_handlers(config: Config, stop_event: Event, abort_event: Event, 
 
 
 def time_left_text(seconds: float) -> str:
-    """'~N min' under two hours, '~N.N h' otherwise."""
+    """'~N min' under two hours, '~N.N h' otherwise. The two-hour switch is arbitrary; any
+    similar value would do."""
     if seconds < 7200:
         return f"~{seconds / 60:.0f} min"
     return f"~{seconds / 3600:.1f} h"

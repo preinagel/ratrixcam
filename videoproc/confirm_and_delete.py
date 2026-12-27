@@ -439,6 +439,8 @@ def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
     the caller's."""
     _ = parser.add_argument(
         "--min_age_hours",
+        # one day: the archive's backup was taken to run daily when this was
+        # written; not verified here
         default=24.0,
         type=float,
         help="a destination file modified more recently than this is not deletable yet -- a proxy for "

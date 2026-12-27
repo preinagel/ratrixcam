@@ -44,8 +44,12 @@ END_PAUSE_INTERVALS = 2.5  # preview intervals the shutdown waits after the fina
 RE_REQUEST_RETRY_WINDOW = 15  # seconds a re-requested transfer keeps retrying at cleanup: long enough for a
                               # glitch, not for a drive swap; save_drive_problem has just passed when the
                               # cleanup starts, so what fails here is a glitch or permanent
-STOP_SPACE_FACTOR = 11  # free space a stop requires beyond everything in temp: the largest clip there, this
-                        # many times over, so that the clips still open at the stop click fit as well
+# free space a stop requires beyond everything in temp: the largest clip there,
+# this many times over, so that the clips still open at the stop click fit as
+# well. 11 = the server's TRANSFER_SPACE_FACTOR (10, what each final transfer's
+# own check demands) plus one clip of growth for the clips still open; design
+# intent, not measured
+STOP_SPACE_FACTOR = 11
 
 
 def save_drive_problem(config: Config) -> str | None:
@@ -616,7 +620,8 @@ def _move_tree(src: Path, dst: Path) -> bool:
 def _free_name(folder: Path, name: str) -> Path:
     """folder/name if nothing is there yet, else the name with _from_temp (then _from_temp3,
     _from_temp4, ...) before the extension, so that nothing already in the folder is written
-    over by a stray file or folder gathered from temp."""
+    over by a stray file or folder gathered from temp. The number counts the occupants of
+    the name: the original is 1, the unnumbered _from_temp is 2, so 2 is never written."""
     target = folder / name
     stem, ext = os.path.splitext(name)
     n = 1

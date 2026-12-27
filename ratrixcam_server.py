@@ -42,8 +42,12 @@ TRANSFER_RETRY_WINDOW: float = 180  # seconds of silent retrying before a clip i
                                     # planned SSD swap (eject, unplug, plug in, mount) without a frame lost; the
                                     # cameras' final transfers at stop wait this long on a missing or full drive,
                                     # so it must stay well under the 10-minute shutdown kill timeout
-TRANSFER_SPACE_FACTOR = 10  # free space required at the destination, as a multiple of the clip's size;
-                            # generous so that the cameras' near-simultaneous transfers all fit or all wait
+# free space required at the destination, as a multiple of the clip's size;
+# generous so that the cameras' near-simultaneous transfers all fit or all
+# wait: eight cameras close their clips within seconds of each other and each
+# checks the same free figure, so ten covers them all with a margin; not
+# measured
+TRANSFER_SPACE_FACTOR = 10
 
 
 def move_file(

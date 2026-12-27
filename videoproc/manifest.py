@@ -20,6 +20,8 @@ from datetime import datetime
 from pathlib import Path
 
 REQUIRED_COLUMNS = ["path", "subjID", "view", "clip_start"]
+# visually lossless for these recordings at a fraction of the raw size, near
+# x264's default 23 (the lab's choice)
 DEFAULT_CRF = 25
 
 SUMMARY_FILENAME = "summary_by_subj_and_view.csv"
