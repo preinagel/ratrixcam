@@ -439,7 +439,7 @@ async function saveFile() {
   const { data: probe } = await api("GET", `/api/config?path=${encodeURIComponent(path)}`);
   if (probe.exists && !confirm(`${probe.path} exists. Overwrite it?`)) { setStatus("Not saved", ""); return; }
   const { ok, data } = await api("PUT", `/api/config?path=${encodeURIComponent(path)}`, fileObject());
-  if (ok) setStatus(`Saved ${data.path}`, "ok");
+  if (ok) setStatus(`Saved ${data.path}` + (data.previous ? `; previous version kept as ${data.previous}` : "") + (data.previous_error ? `; ${data.previous_error}` : ""), "ok");
   else setStatus(`Not saved: ${(data.problems || ["unknown error"]).join("; ")}`, "error");
 }
 

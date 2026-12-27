@@ -152,6 +152,65 @@ def test_a_saved_file_holds_every_run_level_key_even_an_empty_prefix(server: Ser
     assert code == 400 and "default_crf" in problems(reply)  # the recorder refuses it, so the editor does not write it
 
 
+def test_overwriting_a_config_keeps_a_dated_copy_of_the_previous_one(server: Server, tmp_path: Path):
+    base, _ = server
+    target = tmp_path / "camera_config.json"
+    old = '{"old": "contents"}\n'
+    _ = target.write_text(old)
+    code, reply = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+    assert code == 200, reply
+    copy = Path(str(reply["previous"]))
+    assert copy.parent == tmp_path
+    head, date, clock = copy.name.removesuffix(".json").split("_")[-3:]
+    assert copy.name.startswith("camera_config.previous_") and copy.suffix == ".json"
+    assert head == "config.previous" and len(date) == 8 and len(clock) == 6 and (date + clock).isdigit()
+    assert copy.read_text() == old
+    assert decode(target.read_bytes()) == good_config(tmp_path)
+    # a second overwrite, even within the same second, leaves the first copy alone
+    second = target.read_text()
+    code, again = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+    assert code == 200, again
+    assert again["previous"] != reply["previous"]
+    assert copy.read_text() == old
+    assert Path(str(again["previous"])).read_text() == second
+
+
+def test_saving_to_a_new_path_makes_no_copy(server: Server, tmp_path: Path):
+    base, _ = server
+    target = tmp_path / "new.json"
+    code, reply = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+    assert code == 200
+    assert reply == {"ok": True, "path": str(target)}
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_a_copy_that_cannot_be_made_is_reported_and_the_config_is_still_saved(server: Server, tmp_path: Path):
+    base, _ = server
+    # the file and its temporary name fit in 255 bytes, the dated copy's name does not
+    target = tmp_path / ("c" * 240 + ".json")
+    _ = target.write_text("{}")
+    code, reply = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+    assert code == 200, reply
+    assert "could not keep a copy of the previous file" in str(reply["previous_error"])
+    assert "previous" not in reply
+    assert decode(target.read_bytes()) == good_config(tmp_path)
+
+
+def test_saving_over_the_options_file_is_refused(server: Server, tmp_path: Path):
+    base, options_file = server
+    _ = call(base, "GET", "/api/options")  # makes sure the file is there
+    before = options_file.read_bytes()
+    link = tmp_path / "link.json"
+    link.symlink_to(options_file)
+    for target in (options_file, link):
+        code, reply = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+        assert code == 400
+        assert "options file" in problems(reply)
+    assert options_file.read_bytes() == before
+    assert link.is_symlink()
+    assert not list(options_file.parent.glob("*.previous_*"))
+
+
 def test_name_not_ending_in_json_is_refused(server: Server, tmp_path: Path):
     base, _ = server
     target = tmp_path / "camera_config.txt"

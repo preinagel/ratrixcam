@@ -176,6 +176,31 @@ def expand(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
 
 
+def same_path(a: str, b: str) -> bool:
+    """Whether two paths name one file, through links and, when both exist, through
+    a difference in letter case on a file system that ignores it."""
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
+
+
+def keep_previous(target: str) -> str:
+    """Copy the file at target to a dated file beside it and return the copy's path.
+    An existing file is never written over: a taken name gets a number."""
+    with open(target, "rb") as f:
+        contents = f.read()
+    stem, suffix = os.path.splitext(target)
+    base = f"{stem}.previous_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    copy = base + suffix
+    number = 1
+    while os.path.lexists(copy):
+        number += 1
+        copy = f"{base}_{number}{suffix}"
+    with open(copy, "xb") as f:
+        _ = f.write(contents)
+    return copy
+
+
 def check_config(data: object) -> list[str]:
     """Problems that would stop the camera program from loading this config, as messages;
     empty when it is fine."""
@@ -326,6 +351,8 @@ class EditorHandler(SimpleHTTPRequestHandler):
                         config[key] = os.path.expanduser(value)
             if not target.lower().endswith(".json"):
                 problems.append("the file name must end in .json")
+            if same_path(target, self.options_file):
+                problems.append("the config must not be saved over the editor's options file")
             if config is not None:
                 folders = {os.path.abspath(expand(str(config[k]))) for k in ("temp_path", "save_path") if config.get(k)}
                 if any(os.path.commonpath([os.path.abspath(target), f]) == f for f in folders):  # at any depth
@@ -336,15 +363,22 @@ class EditorHandler(SimpleHTTPRequestHandler):
             if problems or config is None:
                 self.send_json({"ok": False, "problems": problems}, HTTPStatus.BAD_REQUEST)
                 return
+            reply: dict[str, object] = {"ok": True, "path": target}
             try:
                 tmp = target + ".tmp"
                 with open(tmp, "w") as f:
                     _ = f.write(config_text(config))
+                if os.path.isfile(target):
+                    # a copy that cannot be made is reported; the save still happens
+                    try:
+                        reply["previous"] = keep_previous(target)
+                    except OSError as e:
+                        reply["previous_error"] = f"could not keep a copy of the previous file: {e.strerror or e}"
                 os.replace(tmp, target)
             except OSError as e:
                 self.send_json({"ok": False, "problems": [f"could not write {target}: {e.strerror or e}"]}, HTTPStatus.BAD_REQUEST)
                 return
-            self.send_json({"ok": True, "path": target})
+            self.send_json(reply)
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
