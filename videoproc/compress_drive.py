@@ -320,6 +320,7 @@ class MotionResult:
     peak_frame_number: int | None
     motion_k: int  # the clip is judged on its motion_k-th highest scored frame
     filler_frames_skipped: int = 0  # sampled frames left unscored as filler
+    brightness: detect_motion.Brightness | None = None  # of the scored frames
 
 
 class CompressionLogger(Logger):
@@ -327,9 +328,16 @@ class CompressionLogger(Logger):
 
     motion_k: int | None = None
     filler_frames_skipped: int | None = None
+    # the fields of detect_motion.Brightness, as written to the log
+    y_mean: str | None = None
+    y_p05: str | None = None
+    y_p95: str | None = None
+    bottom_pile_up_share: str | None = None
+    top_pile_up_share: str | None = None
 
     def __init__(self, log_path: Path, action_items_path: Path):
-        super().__init__(log_path, action_items_path, [*LOG_FIELDS, "motion_k", "filler_frames_skipped"])
+        own_fields = ["motion_k", "filler_frames_skipped", *detect_motion.Brightness._fields]
+        super().__init__(log_path, action_items_path, [*LOG_FIELDS, *own_fields])
 
 
 FILLER_KINDS = ("duplicate", "blank")  # frame-time file kinds of the recorder's hole fillers
@@ -383,17 +391,23 @@ def run_motion_detection(
     try:
         start = time.time()
         n_skipped = 0
+        brightness: list[detect_motion.Brightness] = []  # filled with at most one
         if skip_frames:
             motion_by_frame, peak_frame, peak_frame_number, n_skipped = cast(
                 "tuple[detect_motion.Scores, MatLike | None, int | None, int]",
                 detect_motion.motion_scores(
-                    input_path, play_video=False, return_peak=True, skip_frames=skip_frames, return_skipped=True
+                    input_path,
+                    play_video=False,
+                    return_peak=True,
+                    skip_frames=skip_frames,
+                    return_skipped=True,
+                    brightness=brightness,
                 ),
             )
         else:
             motion_by_frame, peak_frame, peak_frame_number = cast(
                 "tuple[detect_motion.Scores, MatLike | None, int | None]",
-                detect_motion.motion_scores(input_path, play_video=False, return_peak=True),
+                detect_motion.motion_scores(input_path, play_video=False, return_peak=True, brightness=brightness),
             )
         if n_skipped:
             print(f"    {n_skipped} sampled filler frame(s) not scored")
@@ -417,6 +431,7 @@ def run_motion_detection(
             peak_frame_number,
             motion_k,
             n_skipped,
+            brightness[0] if brightness else None,
         )
 
     except IndexError:
@@ -630,6 +645,7 @@ def main(
                 )
             else:
                 print("motion review OFF: no stills; time series kept for every scored clip")
+            print("brightness statistics of every scored clip are logged in compression_log.csv")
         else:
             print("motion detection OFF: all clips will be compressed at their manifest crf regardless of motion")
 
@@ -716,6 +732,9 @@ def main(
                         logger.n_frames_over_threshold = motion.n_frames_over_threshold
                         logger.motion_k = motion.motion_k
                         logger.filler_frames_skipped = motion.filler_frames_skipped
+                        if motion.brightness is not None:
+                            for name, value in motion.brightness._asdict().items():  # pyright: ignore[reportAny]  # _asdict is untyped
+                                setattr(logger, name, f"{value:.4g}")
                         if motion_review and not motion.found_motion:
                             n_no_motion += 1
                             assert motion.peak_frame is not None and motion.peak_frame_number is not None  # return_peak=True

@@ -16,7 +16,8 @@ import pytest
 from helpers import (
     NEAR_MISS_TIME, STUDYNAME, SUBJECT, SUBJECT_PREFIX, T11_DATE, T11_TIME, TIMES, VIDEOPROC_DIR,
     add_manifest_row, dest_path, fname, is_true, last_index_row, latest_run_dir, manifest_path,
-    place, place_clip, read_log, read_rows, run_compress_drive, session_folder_path, source_path,
+    place, place_clip, read_log, read_rows, run_compress_drive, run_confirm_and_delete, session_folder_path,
+    source_path,
 )
 
 sys.path.insert(0, str(VIDEOPROC_DIR))
@@ -314,6 +315,99 @@ def test_statistics_are_taken_over_the_scored_frames_only(monkeypatch):
 
     scores = np.array([np.nan, np.nan])
     assert compress_drive.run_motion_detection(Path("clip.mp4"), 50, 0.0015, skip_frames={1}) is None
+
+
+BRIGHTNESS_COLUMNS = ["y_mean", "y_p05", "y_p95", "bottom_pile_up_share", "top_pile_up_share"]
+
+
+def grey_capture(frames: list[npt.NDArray[np.uint8]]):
+    """A FramesCapture that delivers the given frames."""
+
+    def make(path):
+        capture = FramesCapture(path)
+        capture.frames = list(frames)
+        return capture
+
+    return make
+
+
+def test_brightness_means_and_percentiles_are_over_the_scored_frames(monkeypatch):
+    # frame i has grey level i; the scored frames are 39, 49, ..., 139
+    frames = [np.full((90, 120, 3), i, dtype=np.uint8) for i in range(140)]
+    monkeypatch.setattr("detect_motion.cv.VideoCapture", grey_capture(frames))
+
+    brightness: list[detect_motion.Brightness] = []
+    scores = detect_motion.motion_scores("clip.mp4", False, brightness=brightness)
+    assert isinstance(scores, np.ndarray) and len(scores) == 11
+    assert len(brightness) == 1
+    assert brightness[0].y_mean == pytest.approx(89)
+    assert brightness[0].y_p05 == pytest.approx(44) and brightness[0].y_p95 == pytest.approx(134)
+    assert brightness[0].bottom_pile_up_share == 0 and brightness[0].top_pile_up_share == 0
+
+    # a skipped filler frame is left out: without 139 the mean is that of 39..129
+    skipped: list[detect_motion.Brightness] = []
+    _ = detect_motion.motion_scores("clip.mp4", False, skip_frames={139}, brightness=skipped)
+    assert skipped[0].y_mean == pytest.approx(84)
+
+
+def test_brightness_pile_up_shares_and_luminance_weights(monkeypatch):
+    # of the 45 rows of every second one: 5 black, 9 white, 31 pure red (Y 76.245)
+    frame = np.full((90, 120, 3), (0, 0, 255), dtype=np.uint8)
+    frame[:10] = 0
+    frame[10:28] = 255
+    monkeypatch.setattr("detect_motion.cv.VideoCapture", grey_capture([frame] * 60))
+
+    brightness: list[detect_motion.Brightness] = []
+    _ = detect_motion.motion_scores("clip.mp4", False, brightness=brightness)
+    assert brightness[0].y_mean == pytest.approx((9 * 255 + 31 * 0.299 * 255) / 45)
+    assert brightness[0].bottom_pile_up_share == pytest.approx(5 / 45)
+    assert brightness[0].top_pile_up_share == pytest.approx(9 / 45)
+
+
+def test_no_brightness_where_no_frame_is_scored(monkeypatch):
+    frames = [np.full((90, 120, 3), 128, dtype=np.uint8) for _ in range(30)]  # warm-up only
+    monkeypatch.setattr("detect_motion.cv.VideoCapture", grey_capture(frames))
+    brightness: list[detect_motion.Brightness] = []
+    _ = detect_motion.motion_scores("clip.mp4", False, brightness=brightness)
+    assert brightness == []
+
+
+def test_brightness_is_logged_for_a_scored_clip_and_blank_for_a_copied_one(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["R30"], source_root, "10-00-00")
+    _ = place_clip(clips["C30"], source_root, "10-01-00")  # already compressed
+    result = run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4", "--motion_detection"])
+    assert result.returncode == 0, result.stderr
+    assert "brightness statistics of every scored clip are logged" in result.stdout
+
+    run_dir = latest_run_dir(dest_root, "compression_")
+    log = read_log(run_dir)
+    scored, copied = log[fname("10-00-00")], log[fname("10-01-00")]
+    assert list(scored)[-6:] == ["filler_frames_skipped", *BRIGHTNESS_COLUMNS]
+    for name in ("y_mean", "y_p05", "y_p95"):
+        assert 0 <= float(scored[name]) <= 255
+    for name in ("bottom_pile_up_share", "top_pile_up_share"):
+        assert 0 <= float(scored[name]) <= 1
+    for name in BRIGHTNESS_COLUMNS:
+        assert scored[name] == f"{float(scored[name]):.4g}"  # 4 significant digits
+        assert copied[name] == ""
+
+    confirm = run_confirm_and_delete(source_root, dest_root, extra_args=["--min_age_hours", "0"])
+    assert confirm.returncode == 0, confirm.stderr
+    inspection = read_log(latest_run_dir(dest_root, "confirm_"))[fname("10-00-00")]
+    assert not set(BRIGHTNESS_COLUMNS) & set(inspection)
+
+
+def test_motion_detection_off_leaves_the_brightness_columns_blank(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["R30"], source_root, "10-00-00")
+    result = run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4"])
+    assert result.returncode == 0, result.stderr
+    assert "brightness statistics" not in result.stdout
+    row = read_log(latest_run_dir(dest_root, "compression_"))[fname("10-00-00")]
+    assert [row[name] for name in BRIGHTNESS_COLUMNS] == [""] * 5
 
 
 def test_filler_frames_are_the_duplicate_and_blank_rows_and_a_cut_off_last_line_is_ignored(tmp_path, capsys):
