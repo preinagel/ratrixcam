@@ -378,6 +378,7 @@ def run_motion_detection(
     motion_threshold: float,
     motion_min_frames: int = 1,
     skip_frames: set[int] | None = None,
+    overlay_strip: float | None = detect_motion.OVERLAY_STRIP,
 ) -> MotionResult | None:
     """Motion detection on one clip. None when the clip has too few frames to score.
 
@@ -403,12 +404,15 @@ def run_motion_detection(
                     skip_frames=skip_frames,
                     return_skipped=True,
                     brightness=brightness,
+                    overlay_strip=overlay_strip,
                 ),
             )
         else:
             motion_by_frame, peak_frame, peak_frame_number = cast(
                 "tuple[detect_motion.Scores, MatLike | None, int | None]",
-                detect_motion.motion_scores(input_path, play_video=False, return_peak=True, brightness=brightness),
+                detect_motion.motion_scores(
+                    input_path, play_video=False, return_peak=True, brightness=brightness, overlay_strip=overlay_strip
+                ),
             )
         if n_skipped:
             print(f"    {n_skipped} sampled filler frame(s) not scored")
@@ -557,11 +561,15 @@ def main(
     motion_review: bool,
     call_note: str | None = None,
     motion_min_frames: int = 1,
+    overlay_strip: float | None = detect_motion.OVERLAY_STRIP,
 ) -> Path | None:
     """(optional motion detection) -> compression, for every clip the manifest(s) list.
     `call_note`, given by a caller such as the ratrixcam wrapper, is printed in place of the
     command line. Returns the run's metadata folder, or None if the run stopped before
-    processing."""
+    processing. An overlay_strip that is None or negative is off."""
+
+    if overlay_strip is not None and overlay_strip < 0:
+        overlay_strip = None
 
     # confirm both roots are reachable before creating the run's metadata folder or
     # writing anything else under `output`
@@ -601,6 +609,7 @@ def main(
         "motion_percentile": motion_percentile,
         "motion_threshold": motion_threshold,
         "motion_min_frames": motion_min_frames,
+        "overlay_strip": overlay_strip,
         "motion_review": motion_review,
         "n_threads": n_threads,
         "compress_spd": compress_spd,
@@ -638,7 +647,12 @@ def main(
             print("motion detection ON: clips with no detected motion will be aggressively compressed")
             print(
                 f"    threshold {motion_threshold} at the {motion_percentile}th percentile, "
-                + f"at least {motion_min_frames} scored frame(s)"
+                + f"at least {motion_min_frames} scored frame(s); "
+                + (
+                    "overlay strip off"
+                    if overlay_strip is None
+                    else f"overlay strip from {overlay_strip} of the height not counted"
+                )
             )
             if motion_review:
                 print(
@@ -724,6 +738,7 @@ def main(
                     motion = run_motion_detection(
                         input_path, motion_percentile, motion_threshold, motion_min_frames,
                         skip_frames=read_filler_frames(input_path),
+                        overlay_strip=overlay_strip,
                     )
                     # too few frames to score: treated as motion, i.e. the conservative encoding
                     found_motion = True if motion is None else motion.found_motion
@@ -867,6 +882,15 @@ def main(
         log_file.close()
 
 
+def overlay_strip_value(text: str) -> float:
+    """The --overlay_strip option's value: a share of the frame height, or -1 for
+    off, which may also be written none."""
+    value = -1.0 if text.lower() == "none" else float(text)
+    if value != -1 and not 0 <= value <= 1:
+        raise argparse.ArgumentTypeError(f"{text}: give a value from 0 to 1, or -1 or none for off")
+    return value
+
+
 def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
     """The options that control how each clip is processed, shared with the ratrixcam wrapper
     (process_ratrixcam_output.py); the source, destination and manifest arguments are the
@@ -900,6 +924,13 @@ def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
         + "The default 0 classifies every clip as motion (encoded according to camera policy) while still "
         + "recording motion_timeseries.csv; a working value is calibrated on the rig's own raw video, "
         + "e.g. from the motion_timeseries.csv of a run at the default",
+    )
+    _ = parser.add_argument(
+        "--overlay_strip",
+        default=detect_motion.OVERLAY_STRIP,
+        type=overlay_strip_value,
+        help="with --motion_detection: motion is not counted from this share of the frame height, measured from "
+        + "the top, to the bottom, where the recorder's text is; -1 or none counts the whole frame",
     )
     _ = parser.add_argument(
         "--motion_review",
