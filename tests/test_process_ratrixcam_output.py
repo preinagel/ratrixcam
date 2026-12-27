@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from helpers import DATE, SUBJECT, VIDEOPROC_DIR, clip_start, fname, latest_run_dir, place, read_log, read_rows
 
 import process_ratrixcam_output  # noqa: E402  # conftest puts the videoproc folder on the path
@@ -430,6 +431,77 @@ def test_confirm_keeps_a_run_folder_whose_destination_copy_differs(tmp_path, cli
     assert result.stdout.count("Type DELETE to proceed") == 1
     assert "run folder NOT verified" in result.stdout and "differs: notes.txt" in result.stdout
     assert (root / "ratrixcam_run_metadata" / RUN_ID / "notes.txt").exists()
+
+
+def run_confirm_meanwhile(root: Path, dest: Path, meanwhile: str, n_delete_prompts=2, write_leftovers="n") -> subprocess.CompletedProcess[str]:
+    """confirm --delete with the statement `meanwhile` run after each run's clips are dealt
+    with and before its run folder is: what happens to the source in between."""
+    script = f"""
+import shutil, sys
+from pathlib import Path
+import process_ratrixcam_output as wrapper
+real = wrapper.confirm_and_delete.main
+def fail(path):
+    raise OSError("resource busy")
+def main(**kwargs):
+    outcome = real(**kwargs)
+    {meanwhile}
+    return outcome
+wrapper.confirm_and_delete.main = main
+root, dest = Path(sys.argv[1]), Path(sys.argv[2])
+sys.exit(wrapper.confirm(root, dest, no_pause=True, min_age_hours=0.0, decode=False, delete=True, delete_partial=False))
+"""
+    cmd = [sys.executable, "-c", script, str(root), str(dest)]
+    stdin = "DELETE\n" * n_delete_prompts + write_leftovers + "\n"
+    return subprocess.run(cmd, cwd=VIDEOPROC_DIR, input=stdin, capture_output=True, text=True, timeout=300)
+
+
+@pytest.mark.parametrize("meanwhile", [
+    f"shutil.rmtree(Path(sys.argv[1]) / 'ratrixcam_run_metadata' / '{RUN_ID}')",
+    f"d = Path(sys.argv[1]) / 'ratrixcam_run_metadata' / '{RUN_ID}'; shutil.rmtree(d); d.mkdir()",
+], ids=["absent", "empty"])
+def test_confirm_does_not_verify_an_absent_or_empty_source_run_folder(tmp_path, clips, meanwhile):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    _ = make_drive(root, clips)
+    assert run_wrapper(root, dest).returncode == 0
+
+    result = run_confirm_meanwhile(root, dest, meanwhile, n_delete_prompts=1, write_leftovers="y")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert result.stdout.count("Type DELETE to proceed") == 1  # the clips only; no folder prompt
+    assert "cannot verify: source folder empty or unreadable; kept" in result.stdout
+    assert "run folder verified" not in result.stdout
+    folders = read_rows(root / "leftover_run_folders.csv")
+    assert [(r["path"], r["n_files"]) for r in folders] == [(f"ratrixcam_run_metadata/{RUN_ID}", "0")]
+    assert folders[0]["reason"] == "cannot verify: source folder empty or unreadable"
+
+
+def test_confirm_deletes_no_run_folder_once_the_source_root_is_gone(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    _ = make_drive(root, clips)
+    assert run_wrapper(root, dest).returncode == 0
+
+    result = run_confirm_meanwhile(root, dest, "shutil.rmtree(sys.argv[1])")
+    assert result.returncode == 1, result.stderr + result.stdout
+    assert result.stdout.count("source root not mounted") == 1
+    assert result.stdout.count("Type DELETE to proceed") == 1
+    assert "Traceback" not in result.stderr + result.stdout
+    assert "not inventoried" in result.stdout
+
+
+def test_confirm_reports_a_run_folder_that_cannot_be_removed(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    _ = make_drive(root, clips)
+    assert run_wrapper(root, dest).returncode == 0
+
+    result = run_confirm_meanwhile(root, dest, "wrapper.shutil.rmtree = fail", write_leftovers="y")
+    assert result.returncode == 1, result.stderr + result.stdout
+    assert f"run folder <source>/ratrixcam_run_metadata/{RUN_ID} not removed: resource busy" in result.stdout
+    assert "Traceback" not in result.stderr + result.stdout
+    folders = read_rows(root / "leftover_run_folders.csv")
+    assert len(folders) == 1 and folders[0]["reason"] == "verified; removal failed: resource busy"
 
 
 def test_confirm_delete_refuses_when_a_listed_clip_is_not_at_the_destination(tmp_path, clips):
