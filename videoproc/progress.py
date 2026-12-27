@@ -17,6 +17,12 @@ RATE_WINDOW_SECONDS = 600
 LINE_INTERVAL_SECONDS = 60
 
 
+def terminal_columns() -> int:
+    """The width the progress line is cut to (its own name, so a test can stub it
+    without touching shutil, which pytest's reporter uses too)."""
+    return shutil.get_terminal_size().columns
+
+
 def duration(seconds: float) -> str:
     """H:MM:SS, the hours not wrapping into days."""
     minutes, secs = divmod(round(seconds), 60)
@@ -148,7 +154,7 @@ class Progress:
         it can be rewritten in place."""
         if self._terminal is None:
             return
-        text = self.line()[: shutil.get_terminal_size().columns - 1]
+        text = self.line()[: terminal_columns() - 1]
         _ = self._terminal.write("\r" + text)
         self._terminal.flush()
         self._shown = len(text)

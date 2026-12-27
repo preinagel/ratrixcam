@@ -1,7 +1,6 @@
 """The progress line of the long videoproc loops, on a clock the test sets."""
 
 import io
-import os
 import sys
 from datetime import datetime
 from typing import override
@@ -26,7 +25,7 @@ class Terminal(io.StringIO):
 
 
 def terminal_width(monkeypatch: pytest.MonkeyPatch, columns: int) -> None:
-    monkeypatch.setattr("progress.shutil.get_terminal_size", lambda: os.terminal_size((columns, 24)))
+    monkeypatch.setattr("progress.terminal_columns", lambda: columns)
 
 
 def steps(progress: Progress, clock: Clock, n: int, seconds_each: float) -> None:
