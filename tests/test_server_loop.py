@@ -5,7 +5,10 @@ arrivals is filled slot by slot, and a silent camera is given up on by the clock
 
 import csv
 import multiprocessing
+import time
 from datetime import datetime
+from multiprocessing import Process
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -54,6 +57,27 @@ class FakeWriter:
             _ = f.write(b"clip" * self.frames)
 
 
+# Stands in for the time module in the server and in the fake camera: time
+# passes only when one of them sleeps, so a pause of the machine running the
+# tests changes nothing. Each sleep overruns a little, as a real one does,
+# so that a limit slept up to is passed and not met to a rounding error.
+class FakeClock:
+    EPOCH: float = 1_767_348_000.0  # what time() starts from
+    OVERRUN: float = 0.0001  # seconds
+
+    def __init__(self):
+        self.now: float = 0.0
+
+    def time(self) -> float:
+        return self.EPOCH + self.now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds + self.OVERRUN
+
+
 def run_server(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, frames: int, calibration: Calibration | None = None,
     silences: dict[int, float] | None = None, give_up: float = 1.0,
@@ -62,10 +86,22 @@ def run_server(
     (the 3-s warm-up takes the first 150), with 1-s clips, optionally silent for a while
     after given frames; the config and the writers it opened. The end of the frames looks
     like a freeze to the server, so the give-up is short unless a test needs a longer one,
-    and the last clip of every run is filled to its boundary."""
+    and the last clip of every run is filled to its boundary. The server and the camera share
+    a fake clock until the capture loop has ended."""
     config, _ = make_config(tmp_path)
     config = config.model_copy(update={"time_slice": 1})
     FakeWriter.opened = []
+    clock = FakeClock()
+    monkeypatch.setattr(server, "time", clock)
+    monkeypatch.setattr("test_camera_measure.time", clock)
+    wait_for_transfers = server.wait_for_transfers
+
+    # the transfers are real processes: the wait for them takes real time
+    def wait_in_real_time(processes: list[Process], abort_event: Event | None) -> tuple[int, int]:
+        monkeypatch.setattr(server, "time", time)
+        return wait_for_transfers(processes, abort_event)
+
+    monkeypatch.setattr(server, "wait_for_transfers", wait_in_real_time)
     monkeypatch.setattr("ratrixcam_server.cv2.VideoCapture", lambda index: OpenableFakeCapture(fps=50, width=64, height=48, frames=frames, silences=silences))
     monkeypatch.setattr("ratrixcam_server.cv2.VideoWriter", FakeWriter)
     monkeypatch.setattr(server, "GIVE_UP_SECONDS", give_up)
@@ -169,8 +205,7 @@ def test_a_freeze_is_filled_as_it_goes_and_the_boundary_inside_it_closes_the_cli
     kinds = [r["kind"] for r in frozen]
     arrived = kinds.count("frame")
     assert 20 <= arrived <= 30 and kinds.count("duplicate") == 1 and 18 <= kinds.count("blank") <= 30  # filled to the 1-s boundary
-    assert 47 <= len(kinds) <= 56  # about a second of slots at 50 fps, arrived and fillers together (the fake camera
-    # hands out a small backlog from the warm-up without waiting, so the arrived part can run a little over)
+    assert 47 <= len(kinds) <= 56  # about a second of slots at 50 fps, arrived and fillers together
     assert kinds[-1] in ("blank", "duplicate")  # the clip ended inside the silence
     assert all(r["kind"] == "frame" for r in clips[1][:5])  # the next clip starts at the resumed frame, no filler before it
     assert f"delivered {arrived} frames in 1.0 s" in out  # the watch counts arrived frames, not written ones
