@@ -469,10 +469,11 @@ def write_frame(writer: cv2.VideoWriter, frame: MatLike, params: CameraParams, s
 
     font = cv2.FONT_HERSHEY_PLAIN
     font_scale = params.height / 480
+    thickness = max(1, round(font_scale))  # strokes grow with the letters
 
     def draw(text: str, x: int, y: int) -> None:
         # white text, anti-aliased, positioned as a fraction of the frame size
-        _ = cv2.putText(frame, text, (x, y), font, font_scale, (255, 255, 255), thickness=1, lineType=cv2.LINE_AA)
+        _ = cv2.putText(frame, text, (x, y), font, font_scale, (255, 255, 255), thickness=thickness, lineType=cv2.LINE_AA)
 
     draw(overlay_text, math.ceil(0.015 * params.width), math.floor(0.97 * params.height))  # bottom left
     draw(date_text, math.floor(0.8 * params.width), math.floor(0.94 * params.height))  # bottom right, upper line
@@ -816,6 +817,8 @@ def run(
                 current_datetime,
                 FrameTimes(os.path.join(temp_dir, frame_times_filename(current_file_name))),
             )
+            if not writer_state.writer.isOpened():
+                print(f"WARNING: {os.path.join(temp_dir, current_file_name)}: could not open the clip for writing")
             print(f"Cam_server: Camera {params.name} will now stream to {current_file_name}")
         else:
             gap = now - slot_time

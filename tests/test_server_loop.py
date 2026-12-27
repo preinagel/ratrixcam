@@ -49,6 +49,9 @@ class FakeWriter:
     def frames(self) -> int:
         return len(self.written)
 
+    def isOpened(self) -> bool:
+        return True
+
     def write(self, frame: npt.NDArray[np.uint8]) -> None:
         self.written.append(frame.copy())
 
@@ -239,6 +242,26 @@ def test_a_camera_without_an_entry_is_said_and_measured_instead(monkeypatch: pyt
     assert writers and all(48 < w.fps < 52 for w in writers)
 
 
+def test_a_clip_whose_writer_did_not_open_is_reported_once_and_the_loop_goes_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    def not_opened(_writer: FakeWriter) -> bool:
+        return False
+
+    monkeypatch.setattr(FakeWriter, "isOpened", not_opened)
+    _, writers = run_server(monkeypatch, tmp_path, frames=270)
+    out = capsys.readouterr().out
+    assert len(writers) >= 2  # the loop went on to the next clip
+    assert out.count("could not open the clip for writing") == len(writers)
+    for w in writers:
+        assert out.count(f"WARNING: {w.path}: could not open the clip for writing\n") == 1
+        assert w.frames > 0  # the frames are still handed to the writer
+    assert "shutdown complete" in out
+
+
+def test_a_clip_whose_writer_opened_is_not_reported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    _, writers = run_server(monkeypatch, tmp_path, frames=190)
+    assert writers and "could not open the clip" not in capsys.readouterr().out
+
+
 def test_the_frame_handed_to_the_writer_carries_the_overlay():
     """write_frame draws onto the frame it is given; a frame of zeros comes back with white pixels."""
     written: list[object] = []
@@ -252,3 +275,20 @@ def test_the_frame_handed_to_the_writer_carries_the_overlay():
     server.write_frame(cast(cv2.VideoWriter, cast(object, Writer())), frame, params, datetime(2026, 1, 2, 3, 4, 5), "text")
     assert len(written) == 1 and written[0] is frame
     assert bool(frame.any())  # the text, anti-aliased, is the only thing on it
+
+
+@pytest.mark.parametrize(("width", "height", "expected"), [(640, 480, 1), (1920, 1080, 2)])
+def test_the_overlay_strokes_thicken_with_the_frame_height(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, width: int, height: int, expected: int):
+    used: list[int] = []
+
+    def fake_put_text(frame: object, *_args: object, thickness: int, lineType: int) -> object:
+        _ = lineType
+        used.append(thickness)
+        return frame
+
+    monkeypatch.setattr("ratrixcam_server.cv2.putText", fake_put_text)
+    params = server.CameraParams(name="subj001_cam1", width=width, height=height, fps=30, cam_exposure=0.0, crf=25)
+    frame: npt.NDArray[np.uint8] = np.zeros((height, width, 3), dtype=np.uint8)
+    writer = FakeWriter(str(tmp_path / "clip.mp4"), 0, 30.0, (width, height))
+    server.write_frame(cast(cv2.VideoWriter, cast(object, writer)), frame, params, datetime(2026, 1, 2, 3, 4, 5), "text")
+    assert used == [expected] * 3  # the label, the date and the time
