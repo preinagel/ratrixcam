@@ -5,6 +5,7 @@ test brief; each test function checks one outcome from the already-completed run
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -584,6 +585,84 @@ def test_the_run_summary_ends_with_the_clip_count_total_time_and_rate(tmp_path, 
     assert result.stdout.index("==== run summary ====") < result.stdout.index(timing[0])
     assert timing[0] in (latest_run_dir(dest_root, "compression_") / "terminal.log").read_text()
     assert "\r" not in result.stdout
+
+
+def test_repeated_lines_prints_the_first_files_of_each_reason_and_counts_the_rest(capsys):
+    from progress import RepeatedLines
+
+    repeats = RepeatedLines("some_log.csv")
+    for i in range(8):
+        repeats.say("disk full", f"file{i}: disk full")
+    repeats.say("no permission", "other: no permission")
+    assert capsys.readouterr().out.splitlines() == [f"file{i}: disk full" for i in range(5)] + ["other: no permission"]
+    assert repeats.summary() == ["3 more file(s): disk full; every one is listed in some_log.csv"]
+
+    # several lines of one file count as one file, and all print if it is shown
+    repeats = RepeatedLines("some_log.csv", shown=1)
+    for name in ("a", "b"):
+        for attempt in (1, 2):
+            repeats.say("failed", f"{name} attempt {attempt}", file=name)
+    assert capsys.readouterr().out.splitlines() == ["a attempt 1", "a attempt 2"]
+    assert repeats.summary() == ["1 more file(s): failed; every one is listed in some_log.csv"]
+
+
+def test_clips_too_short_for_motion_detection_are_warned_of_five_times(tmp_path, clips, monkeypatch):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    for minute in range(7):
+        _ = place_clip(clips["R30"], source_root, f"10-{minute:02d}-00")
+    # no scored frame, as for a clip that ends within the warm-up
+    monkeypatch.setattr("detect_motion.motion_scores", lambda *a, **kw: (np.array([]), None, None))
+
+    _ = compress_drive.main(
+        input=source_root, output=dest_root, manifest=[manifest_path(source_root)],
+        studyname=STUDYNAME, subject_prefix=SUBJECT_PREFIX,
+        motion_percentile=99.9, motion_threshold=0.0, n_threads=4,
+        compress_spd="veryfast", recompress=False,
+        overwrite_raw=False, overwrite_compressed=False,
+        motion_detection=True, motion_review=False,
+    )
+
+    run_dir = latest_run_dir(dest_root, "compression_")
+    lines = (run_dir / "terminal.log").read_text().splitlines()
+    assert len([line for line in lines if line.endswith(" has not enough frames for motion detection")]) == 5
+    more = "    2 more file(s): has not enough frames for motion detection; every one is listed in compression_log.csv"
+    assert lines.count(more) == 1
+    assert lines.index(more) < lines.index("==== run summary ====")
+    log = read_log(run_dir)
+    assert len(log) == 7 and {row["status"] for row in log.values()} == {"compressed"}
+
+
+def test_failed_copies_of_one_reason_are_warned_of_for_five_files(tmp_path, clips, monkeypatch):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    for minute in range(7):
+        clip = place_clip(clips["C30"], source_root, f"10-{minute:02d}-00")
+        _ = clip.with_name(clip.stem + "_frames.csv").write_text("frame,arrived,waited_s,worked_s,kind\n")
+    real_copy = shutil.copy2
+
+    def copy_all_but_frame_times(source, target):
+        if str(source).endswith("_frames.csv"):
+            raise OSError(28, "No space left on device", str(target))  # the text names the file
+        return real_copy(source, target)
+
+    monkeypatch.setattr("compress_drive.shutil.copy2", copy_all_but_frame_times)
+    monkeypatch.setattr("compress_drive.time.sleep", lambda _seconds: None)
+
+    encode_in_process(source_root, dest_root)
+
+    run_dir = latest_run_dir(dest_root, "compression_")
+    lines = (run_dir / "terminal.log").read_text().splitlines()
+    assert len([line for line in lines if line.startswith("WARNING: Failed to copy ")]) == 25  # 5 files, 5 attempts
+    assert len([line for line in lines if line.startswith("    WARNING: frame-time file not copied beside it: ")]) == 5
+    for reason in ("copy attempt failed", "frame-time file not copied beside it"):
+        assert (
+            f"    2 more file(s): {reason}: [Errno 28] No space left on device; every one is listed in compression_log.csv"
+            in lines
+        )
+    log = read_log(run_dir)
+    assert len(log) == 7
+    assert all(row["error"].startswith("WARNING: frame-time file not copied") for row in log.values())
 
 
 def test_a_path_listed_twice_is_processed_once(tmp_path, clips):

@@ -47,7 +47,7 @@ from manifest import (
     summarize_by_subject_and_view,
     write_summary,
 )
-from progress import Progress, run_timing
+from progress import Progress, RepeatedLines, run_timing
 from util import build_output_path, code_version, file_lock, get_codec_nframes, shorten
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the repo root, where ratrixcam_naming lives
@@ -269,13 +269,23 @@ def wait_for_connectivity(input_root: Path, output_root: Path) -> bool:
     return False
 
 
-def copy_file(in_file: Path, out_file: Path, max_retries: int = 5) -> None:
+def failure_reason(error: BaseException) -> str:
+    """An error's message without the file names, which an OSError's text ends
+    with: what the failures of many files have in common."""
+    if isinstance(error, OSError) and error.strerror:
+        return f"[Errno {error.errno}] {error.strerror}"
+    return str(error)
+
+
+def copy_file(in_file: Path, out_file: Path, max_retries: int = 5, repeats: RepeatedLines | None = None) -> None:
     """
     Copy a file, retrying up to max_retries times if it fails.
-    Raises an exception if all attempts fail.
+    Raises an exception if all attempts fail, its cause the last attempt's error.
+    With `repeats`, the warnings of failed attempts are limited per reason.
     """
     retry_pause: float = 0.1  # seconds between attempts
     out_file.parent.mkdir(parents=True, exist_ok=True)
+    last_error: Exception | None = None
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -283,14 +293,19 @@ def copy_file(in_file: Path, out_file: Path, max_retries: int = 5) -> None:
             if out_file.exists() and out_file.is_file():
                 return
         except Exception as e:
-            print(
+            last_error = e
+            warning = (
                 f"WARNING: Failed to copy {in_file} to {out_file} (attempt {attempt}/{max_retries}), retrying in {retry_pause} seconds: {e}"
             )
+            if repeats is None:
+                print(warning)
+            else:
+                repeats.say(f"copy attempt failed: {failure_reason(e)}", warning, file=out_file)
             time.sleep(retry_pause)
-    raise RuntimeError(f"Failed to copy {in_file} to {out_file} after {max_retries} attempts")
+    raise RuntimeError(f"Failed to copy {in_file} to {out_file} after {max_retries} attempts") from last_error
 
 
-def copy_frame_times(input_path: Path, output_path: Path, logger: Logger) -> None:
+def copy_frame_times(input_path: Path, output_path: Path, logger: Logger, repeats: RepeatedLines | None = None) -> None:
     """Copy the clip's frame-time file, where there is one beside the source, to beside the
     output: it is the clip's companion wherever the clip goes. A copy that fails is a warning
     on the clip's log row and the terminal, not an error: the clip's own outcome stands, and
@@ -300,10 +315,16 @@ def copy_frame_times(input_path: Path, output_path: Path, logger: Logger) -> Non
     if not sidecar.is_file():
         return
     try:
-        copy_file(sidecar, output_path.with_name(sidecar.name))
+        copy_file(sidecar, output_path.with_name(sidecar.name), repeats=repeats)
     except Exception as e:
         logger.error = f"WARNING: frame-time file not copied ({e})"
-        print(f"    WARNING: frame-time file not copied beside it: {e}")
+        warning = f"    WARNING: frame-time file not copied beside it: {e}"
+        if repeats is None:
+            print(warning)
+        else:
+            cause = e.__cause__
+            why = "no copy after all attempts" if cause is None else failure_reason(cause)
+            repeats.say(f"frame-time file not copied beside it: {why}", warning)
         return
     print("    frame-time file copied beside it")
 
@@ -379,6 +400,7 @@ def run_motion_detection(
     motion_min_frames: int = 1,
     skip_frames: set[int] | None = None,
     overlay_strip: float | None = detect_motion.OVERLAY_STRIP,
+    repeats: RepeatedLines | None = None,
 ) -> MotionResult | None:
     """Motion detection on one clip. None when the clip has too few frames to score.
 
@@ -440,7 +462,12 @@ def run_motion_detection(
         )
 
     except IndexError:
-        print(f"     WARNING: {input_path.resolve()} has not enough frames for motion detection")
+        reason = "has not enough frames for motion detection"
+        warning = f"     WARNING: {input_path.resolve()} {reason}"
+        if repeats is None:
+            print(warning)
+        else:
+            repeats.say(reason, warning)
         return None
 
 
@@ -672,6 +699,7 @@ def main(
 
         n_no_motion = 0
         flagged_by_view: Counter[str] = Counter()
+        repeats = RepeatedLines(log_path.name)
         progress = Progress(len(rows), "compress", log=log_file)
         progress.start()
         for i, row in enumerate(rows):
@@ -724,12 +752,12 @@ def main(
                 # (5) if classify_file returned a decision to copy the file, do so
                 #     (e.g.,an already-compressed source is copied as-is unless --recompress)
                 if decision.action == ACTION_COPY:
-                    copy_file(input_path, output_path)
+                    copy_file(input_path, output_path, repeats=repeats)
                     # the deletion age gate reads this time: the copy's, not the source's
                     os.utime(output_path)
                     logger.status = STATUS_COPIED
                     print("    source already compressed; copied without re-encoding")
-                    copy_frame_times(input_path, output_path, logger)
+                    copy_frame_times(input_path, output_path, logger, repeats)
                     continue
 
                 # (6) motion detection -- only when requested
@@ -739,6 +767,7 @@ def main(
                         input_path, motion_percentile, motion_threshold, motion_min_frames,
                         skip_frames=read_filler_frames(input_path),
                         overlay_strip=overlay_strip,
+                        repeats=repeats,
                     )
                     # too few frames to score: treated as motion, i.e. the conservative encoding
                     found_motion = True if motion is None else motion.found_motion
@@ -834,7 +863,7 @@ def main(
                 logger.compression_ratio = input_path.stat().st_size / output_path.stat().st_size
                 logger.valid_output = True
                 logger.status = STATUS_COMPRESSED
-                copy_frame_times(input_path, output_path, logger)
+                copy_frame_times(input_path, output_path, logger, repeats)
 
             except SkipFile as s:
                 logger.status = s.status
@@ -857,6 +886,8 @@ def main(
                 progress.step()
 
         progress.close()
+        for line in repeats.summary():
+            print(f"    {line}")
         print_summary(
             logger,
             len(rows),

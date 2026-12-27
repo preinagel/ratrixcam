@@ -1,5 +1,7 @@
-"""A progress line for the long loops of compress_drive and confirm_and_delete:
-clips done, time left, expected completion, recent rate and elapsed time.
+"""What the long loops of compress_drive and confirm_and_delete put on the
+terminal: RepeatedLines limits the per-file lines of one reason, and Progress is
+a progress line: clips done, time left, expected completion, recent rate and
+elapsed time.
 
 In an interactive terminal the line stays at the bottom of the screen and is
 rewritten in place; whatever else is printed appears above it. The run's log,
@@ -15,6 +17,37 @@ from typing import Callable, TextIO
 
 RATE_WINDOW_SECONDS = 600
 LINE_INTERVAL_SECONDS = 60
+# files whose lines are printed for one reason before the rest are only counted
+REPEATS_SHOWN = 5
+
+
+class RepeatedLines:
+    """Prints the per-file lines of the first files of each reason and counts the
+    other files; summary() gives one line per reason that has others."""
+
+    def __init__(self, csv_name: str, shown: int = REPEATS_SHOWN):
+        self.csv_name: str = csv_name
+        self.shown: int = shown
+        # per reason, each of its files and whether that file's lines are printed
+        self._files: dict[str, dict[object, bool]] = {}
+
+    def say(self, reason: str, line: str, file: object = None) -> None:
+        """Print `line`, unless enough other files have had this reason. `file`
+        is for a file that may have several lines: it is counted once. Without
+        it, every call is a file of its own."""
+        files = self._files.setdefault(reason, {})
+        key = object() if file is None else file
+        if key not in files:
+            files[key] = len(files) < self.shown
+        if files[key]:
+            print(line)
+
+    def summary(self) -> list[str]:
+        return [
+            f"{len(files) - self.shown} more file(s): {reason}; every one is listed in {self.csv_name}"
+            for reason, files in self._files.items()
+            if len(files) > self.shown
+        ]
 
 
 def terminal_columns() -> int:
