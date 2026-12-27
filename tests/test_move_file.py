@@ -114,14 +114,14 @@ def test_missing_save_root_creates_nothing(clip: Clip, capsys: pytest.CaptureFix
     assert gave_up(capsys.readouterr().out) == [(1, "save folder not found")]
 
 
-def test_a_stranded_clip_names_its_frame_time_file_which_gives_up_in_silence(clip: Clip, capsys: pytest.CaptureFixture[str]):
+def test_a_stranded_clip_and_its_frame_time_file_each_get_one_warning(clip: Clip, capsys: pytest.CaptureFixture[str]):
     """The clip and its frame-time file travel in separate processes; when both are left in
-    temp the terminal gets one line, the clip's."""
+    temp the terminal gets one line for each."""
     times = Path(clip.temp_file).with_name("c_frames.csv")
     _ = times.write_text("frame,arrived,waited_s,worked_s,kind\n")
     os.rmdir(clip.save_root)
     assert server.move_file(str(times), str(Path(clip.out_file).with_name("c_frames.csv")), clip.save_root, pause=0, retry_window=0) is False
-    assert capsys.readouterr().out == ""  # the frame-time file's own transfer says nothing
+    assert capsys.readouterr().out == "WARNING: c_frames.csv left in temp after 1 try: save folder not found\n"
     assert server.move_file(*clip, pause=0, retry_window=0) is False
     assert "WARNING: c.mp4 left in temp after 1 try: save folder not found\n" == capsys.readouterr().out
     assert times.exists() and Path(clip.temp_file).exists()
@@ -217,6 +217,43 @@ def test_gives_up_after_the_window_and_removes_the_partial_copy(
     assert tries >= 2
     assert reason == "copy failed: No space left on device"
     assert out.count("WARNING") == 1
+
+
+def test_a_frame_time_file_that_gives_up_after_the_window_is_named(
+    clip: Clip, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(server, "TRANSFER_RETRY_WINDOW", 0.05)
+    times = Path(clip.temp_file).with_name("c_frames.csv")
+    _ = times.write_text("frame,arrived,waited_s,worked_s,kind\n")
+
+    def partial(_src: str, dst: str):
+        _ = Path(dst).write_bytes(b"frame")
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(shutil, "copy2", partial)
+    out_file = Path(clip.out_file).with_name("c_frames.csv")
+    assert server.move_file(str(times), str(out_file), clip.save_root) is False
+    assert times.exists()
+    assert os.listdir(out_file.parent) == []  # neither the file nor its .part
+    out = capsys.readouterr().out
+    assert re.fullmatch(r"WARNING: c_frames\.csv left in temp after \d+ tries: copy failed: Input/output error\n", out)
+
+
+def test_a_partial_copy_that_cannot_be_removed_is_reported(clip: Clip, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    def cannot_flush(_p: str) -> None:
+        raise OSError(5, "Input/output error")
+
+    def no_remove(_p: str) -> None:
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(server, "flush_to_device", cannot_flush)
+    monkeypatch.setattr(os, "remove", no_remove)
+    assert server.move_file(*clip) is False
+    assert os.listdir(os.path.dirname(clip.out_file)) == ["c.mp4.part"]
+    assert Path(clip.temp_file).read_bytes() == CLIP
+    out = capsys.readouterr().out
+    assert "WARNING: partial copy <save>/day/c.mp4.part could not be removed (Operation not permitted)\n" in out
+    assert gave_up(out) == [(1, "copy failed: Input/output error")]
 
 
 def test_partial_copy_never_carries_the_clip_name(clip: Clip, monkeypatch: pytest.MonkeyPatch):

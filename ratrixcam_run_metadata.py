@@ -520,6 +520,9 @@ class RunMetadata:
                     target = _free_name(self.temp_run_dir, entry.name)
                     _ = shutil.move(str(entry), str(target))
                     print(f"WARNING: folder {entry.name} with {count} file(s) moved into the run metadata folder")
+                    # each names a clip whose frame times are not in its day folder
+                    for f in sorted(target.rglob(f"*{FRAME_TIMES_SUFFIX}")):
+                        print(f"Frame-time file {f.name} not transferred; it is in the run metadata folder as {f.relative_to(self.temp_run_dir)}")
         except OSError as e:
             print(f"WARNING: gathering stills and loose temp files into the run metadata folder failed after {gathered} file(s): {_error_text(e)}")
             return False

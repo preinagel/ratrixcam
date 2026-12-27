@@ -19,7 +19,7 @@ from cv2.typing import MatLike
 from pydantic import BaseModel
 
 from ratrixcam_manifest import ManifestMetadata
-from ratrixcam_naming import FRAME_TIMES_SUFFIX, camera_name, clip_filename, frame_times_filename, still_path
+from ratrixcam_naming import camera_name, clip_filename, frame_times_filename, shorten_path, still_path
 from ratrixcam_utils import (
     CAMERA_LAUNCH_PAUSE,
     Calibration,
@@ -62,8 +62,9 @@ def move_file(
     naming it, and the shutdown cleanup finds such clips by listing temp and re-requests them
     through this same function with its own pause and retry_window (those clips were closed
     long ago, and the drive was checked just before). The clip's frame-time file travels
-    through the same function in its own process and gives no line when it is left in temp:
-    it stays beside its clip, whose WARNING is the one line. Nothing is created unless save_root
+    through the same function in its own process, with a WARNING of its own when it is left
+    in temp: its clip may have arrived without it. A partial copy that cannot be removed from
+    the destination at that point gets a WARNING too. Nothing is created unless save_root
     exists, so a vanished mount point never gets a folder of the same name on the system disk.
     Returns:
         True if the clip was moved
@@ -91,13 +92,12 @@ def move_file(
         if problem == SUPERSEDED:
             return False  # final, already reported: the drive keeps its larger clip, this copy stays in temp under another name
         if time.monotonic() >= deadline:
+            partial = out_file + PARTIAL_SUFFIX
             try:
-                if os.path.exists(out_file + PARTIAL_SUFFIX):
-                    os.remove(out_file + PARTIAL_SUFFIX)  # no partial copies at the destination
-            except OSError:
-                pass
-            if name.endswith(FRAME_TIMES_SUFFIX):
-                return False  # a frame-time file stays beside its clip, whose warning is the one line
+                if os.path.exists(partial):
+                    os.remove(partial)  # no partial copies at the destination
+            except OSError as e:
+                print(f"WARNING: partial copy {shorten_path(partial, [(save_root, '<save>')])} could not be removed ({e.strerror or e})")
             print(f"WARNING: {name} left in temp after {tries} {'try' if tries == 1 else 'tries'}: {problem}")
             return False
         time.sleep(TRANSFER_RETRY_DELAY)

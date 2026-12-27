@@ -590,6 +590,25 @@ def test_a_clip_whose_re_request_fails_travels_with_its_folder(tmp_path, capsys)
     assert "WARNING: folder Test_subj001_cam1 with 1 file(s) moved into the run metadata folder" in out
 
 
+@pytest.mark.usefixtures("no_transfer_waiting")
+def test_each_frame_time_file_left_behind_is_named_with_where_it_was_put(tmp_path, capsys):
+    run, temp, clip = start_run_with_a_stranded_clip(tmp_path, with_sidecar=True)
+    second = "subj001_cam1_20260102_03-05-05"
+    _ = (clip.parent / f"{second}_frames.csv").write_text(SIDECAR_TEXT)  # its clip transferred during the run
+    write_row(str(temp_manifests_dir(run.config.temp_path) / "subj001_cam1_manifest.csv"), f"{DAY}/{second}.mp4", "001", "cam1", "2026-01-02 03:05:05.000", 25)
+    _ = (Path(run.config.save_path) / DAY).write_bytes(b"")  # a file where the day folder should be: every re-request fails
+
+    run.collect_at_shutdown()
+
+    assert not temp.exists()
+    out = capsys.readouterr().out
+    assert "2 frame-time file(s) not transferred stay in the run metadata folder\n" in out
+    for name in (SIDECAR, f"{second}_frames.csv"):
+        assert (run.run_dir / "Test_subj001_cam1" / name).read_text() == SIDECAR_TEXT
+        assert out.count(f"Frame-time file {name} not transferred; it is in the run metadata folder as Test_subj001_cam1/{name}\n") == 1
+    assert out.count("Frame-time file ") == 2  # none for the clip
+
+
 def test_re_requests_are_skipped_as_a_whole_when_the_save_folder_is_gone(tmp_path, capsys):
     run, _, _ = start_run_with_a_stranded_clip(tmp_path)
     shutil.rmtree(run.config.save_path)
