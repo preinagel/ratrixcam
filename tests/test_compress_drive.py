@@ -3,13 +3,25 @@ source/destination tree. run1/run2/run3 are the three sequential runs described 
 test brief; each test function checks one outcome from the already-completed run."""
 
 import os
+import subprocess
+import sys
 import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
 
 from helpers import (
-    NEAR_MISS_TIME, STUDYNAME, SUBJECT, T11_DATE, T11_TIME, TIMES,
+    NEAR_MISS_TIME, STUDYNAME, SUBJECT, SUBJECT_PREFIX, T11_DATE, T11_TIME, TIMES, VIDEOPROC_DIR,
     add_manifest_row, dest_path, fname, is_true, last_index_row, latest_run_dir, manifest_path,
-    place_clip, read_log, read_rows, run_compress_drive, session_folder_path, source_path,
+    place, place_clip, read_log, read_rows, run_compress_drive, session_folder_path, source_path,
 )
+
+sys.path.insert(0, str(VIDEOPROC_DIR))
+if TYPE_CHECKING:  # the real module for the checker; at run time the suite skips without OpenCV
+    import compress_drive
+else:
+    compress_drive = pytest.importorskip("compress_drive", exc_type=ImportError)
 
 
 # ---------------------------------------------------------------------------
@@ -287,4 +299,83 @@ def test_a_path_listed_twice_is_processed_once(tmp_path, clips):
     assert result.returncode == 0, result.stderr
     assert "duplicate" in result.stdout.lower() or "already listed" in result.stdout
     assert "clips listed in the manifest(s): 1" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# the encode is written under a temporary name and renamed only when complete
+# ---------------------------------------------------------------------------
+
+def cut_short(how: str, written_to: list[Path]):
+    """A stand-in for subprocess.run: ffmpeg leaves part of a file and then ends as `how`
+    says; every other command runs as usual."""
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        if command[0] != "ffmpeg":
+            return real_run(command, *args, **kwargs)
+        target = Path(command[-1])
+        written_to.append(target)
+        _ = target.write_bytes(b"part of an encode")
+        if how == "ffmpeg fails":
+            raise subprocess.CalledProcessError(1, command, stderr=b"No space left on device")
+        if how == "interrupted":
+            raise KeyboardInterrupt
+        return subprocess.CompletedProcess(command, 0)  # success reported, output unusable
+
+    return run
+
+
+def encode_in_process(source_root: Path, dest_root: Path) -> None:
+    _ = compress_drive.main(
+        input=source_root, output=dest_root, manifest=[manifest_path(source_root)],
+        studyname=STUDYNAME, subject_prefix=SUBJECT_PREFIX,
+        motion_percentile=99.9, motion_threshold=0.0, n_threads=4,
+        compress_spd="veryfast", recompress=False,
+        overwrite_raw=False, overwrite_compressed=True,
+        motion_detection=False, motion_review=True,
+    )
+
+
+@pytest.mark.parametrize("how", ["ffmpeg fails", "output invalid", "interrupted"])
+def test_an_unfinished_encode_leaves_the_existing_destination_as_it_was(tmp_path, clips, monkeypatch, how):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["R30"], source_root, "10-00-00")
+    existing = dest_path(dest_root, "10-00-00")
+    place(clips["C30"], existing)
+    before = existing.read_bytes()
+    written_to: list[Path] = []
+    monkeypatch.setattr(subprocess, "run", cut_short(how, written_to))  # compress_drive's is this same module
+
+    if how == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            encode_in_process(source_root, dest_root)
+    else:
+        encode_in_process(source_root, dest_root)
+        row = read_log(latest_run_dir(dest_root, "compression_"))[fname("10-00-00")]
+        assert row["status"] == "output_invalid" and is_true(row["action_item"])
+        assert row["output_path"] == str(existing)
+        assert row["compression_success"] == str(how != "ffmpeg fails")
+
+    assert written_to == [existing.with_name(existing.name + ".part")]
+    assert existing.read_bytes() == before
+    assert list(existing.parent.iterdir()) == [existing]
+
+
+def test_a_finished_encode_replaces_the_destination_and_leaves_no_temporary_file(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["R30"], source_root, "10-00-00")
+    existing = dest_path(dest_root, "10-00-00")
+    place(clips["C30"], existing)
+    before = existing.read_bytes()
+
+    result = run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4", "--overwrite_compressed"])
+    assert result.returncode == 0, result.stderr
+
+    row = read_log(latest_run_dir(dest_root, "compression_"))[fname("10-00-00")]
+    assert row["status"] == "compressed" and row["output_path"] == str(existing)
+    assert existing.read_bytes() != before
+    assert list(existing.parent.iterdir()) == [existing]
+    assert ".part" not in result.stdout
 

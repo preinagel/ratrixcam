@@ -68,6 +68,14 @@ PIX_FMT = "yuv420p"
 CRF_NO_MOTION = 40
 GOP_NO_MOTION = 1800  # group of pictures: keyframe interval for aggressive compression of no-motion videos
 
+# an encode is written under the clip's name plus this suffix, and renamed once
+# it has passed its checks; the name does not end as a video's does, so nothing
+# that looks for clips takes it for one
+PARTIAL_SUFFIX = ".part"
+# ffmpeg cannot tell the container from a name ending in PARTIAL_SUFFIX: it is
+# named from the clip's own extension, mp4 for one not listed here
+CONTAINER_BY_EXTENSION = {".mp4": "mp4", ".mov": "mov", ".avi": "avi", ".mkv": "matroska"}
+
 # motion review: material kept so a no-motion classification can be checked before the raw
 # clip is deleted (see --motion_review)
 NO_MOTION_STILLS_DIRNAME = "no_motion_stills"
@@ -343,9 +351,11 @@ def compress_video(
     crf: int,
     gop: int | None,
     compress_spd: str,
+    container: str | None = None,
 ):
     """Compress video using ffmpeg at the given CRF, with a keyframe interval only when gop is
-    given. Returns (success, error message, compression time)."""
+    given, and in the named container (by default the one output_path's extension implies).
+    Returns (success, error message, compression time)."""
     start = time.time()
 
     command = [
@@ -366,6 +376,8 @@ def compress_video(
     ]
     if gop is not None:
         command += ["-g", str(gop)]
+    if container is not None:
+        command += ["-f", container]
     command.append(str(output_path))
 
     # run ffmpeg compression
@@ -376,6 +388,15 @@ def compress_video(
     except subprocess.CalledProcessError as e:
         compression_time = time.time() - start
         return False, cast(bytes, e.stderr).decode("utf-8"), compression_time
+
+
+def remove_partial(partial_path: Path) -> None:
+    """Remove what an unfinished encode left, where there is anything. A file that cannot be
+    removed is a warning: it must not replace the outcome that is being reported."""
+    try:
+        partial_path.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"    WARNING: partial encode not removed: {partial_path} ({e})")
 
 
 def log_not_attempted(logger: Logger, remaining: list[ManifestRow], input_root: Path) -> None:
@@ -648,28 +669,41 @@ def main(
                     crf, gop = (row.crf if row.crf is not None else DEFAULT_CRF), None
                 logger.crf = crf
 
-                # (8) video compression
-                success, err_msg, compression_time = compress_video(
-                    input_path, output_path, n_threads, crf, gop, compress_spd
-                )
-                logger.compression_time = compression_time
-                logger.compression_success = success
-
-                if err_msg:
-                    logger.error = err_msg
-
-                # (9) check output exists, has non-zero size, and frame count matches
-                _, output_n_frames = get_codec_nframes(output_path)
-                if (
-                    (not output_path.exists())
-                    or (output_path.stat().st_size == 0)
-                    or (input_n_frames != output_n_frames)
-                ):
-                    raise SkipFile(
-                        STATUS_OUTPUT_INVALID,
-                        "compressed output missing, empty, or frame count differs from source",
-                        action_item=True,
+                # (8) video compression, under a temporary name beside the destination
+                partial_path = output_path.with_name(output_path.name + PARTIAL_SUFFIX)
+                try:
+                    success, err_msg, compression_time = compress_video(
+                        input_path,
+                        partial_path,
+                        n_threads,
+                        crf,
+                        gop,
+                        compress_spd,
+                        container=CONTAINER_BY_EXTENSION.get(output_path.suffix.lower(), "mp4"),
                     )
+                    logger.compression_time = compression_time
+                    logger.compression_success = success
+
+                    if err_msg:
+                        logger.error = err_msg
+
+                    # (9) check ffmpeg succeeded and the output exists, has non-zero size,
+                    # and matches in frame count; only then does it take the clip's name
+                    _, output_n_frames = get_codec_nframes(partial_path)
+                    if (
+                        (not success)
+                        or (not partial_path.exists())
+                        or (partial_path.stat().st_size == 0)
+                        or (input_n_frames != output_n_frames)
+                    ):
+                        raise SkipFile(
+                            STATUS_OUTPUT_INVALID,
+                            "compressed output missing, empty, or frame count differs from source",
+                            action_item=True,
+                        )
+                    _ = partial_path.replace(output_path)
+                finally:
+                    remove_partial(partial_path)
 
                 logger.compression_ratio = input_path.stat().st_size / output_path.stat().st_size
                 logger.valid_output = True
