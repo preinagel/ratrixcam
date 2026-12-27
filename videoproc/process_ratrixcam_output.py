@@ -60,6 +60,8 @@ LEFTOVER_RUN_FOLDERS = "leftover_run_folders.csv"
 LEFTOVER_UNLISTED_FILES = "leftover_unlisted_files.csv"
 LEFTOVER_FILENAMES = {LEFTOVER_LISTED_CLIPS, LEFTOVER_RUN_FOLDERS, LEFTOVER_UNLISTED_FILES}
 KEPT_NO_DELETE = "verified; --delete not set"
+# the operating system's own folders at a drive root (its Trash among them)
+SYSTEM_DIRNAMES = {".Trashes", ".Spotlight-V100", ".fseventsd", ".TemporaryItems", "$RECYCLE.BIN", ".DocumentRevisions-V100"}
 
 
 # ----------------------------------------------------------------------------- the runs in the folder
@@ -155,12 +157,11 @@ def transfer(src_dir: Path, dest_dir: Path) -> tuple[int, list[str]]:
 
 
 def find_run_metadata_dirs(root: Path) -> list[Path]:
-    """Every run folder under any ratrixcam_run_metadata/ folder in the tree."""
-    found: list[Path] = []
-    for container in root.rglob(RUN_METADATA_DIRNAME):
-        if container.is_dir():
-            found.extend(p for p in sorted(container.iterdir()) if p.is_dir())
-    return found
+    """Every run folder under <root>/ratrixcam_run_metadata/; no deeper folder is searched."""
+    container = root / RUN_METADATA_DIRNAME
+    if not container.is_dir():
+        return []
+    return [p for p in sorted(container.iterdir()) if p.is_dir()]
 
 
 def metadata_destination(folder: Path, destination: Path) -> Path:
@@ -365,16 +366,18 @@ def inventory_leftovers(
     statuses: dict[Path, tuple[str, str, bool]],
     kept_runs: dict[str, str],
 ) -> Leftovers:
-    """Everything under root after the runs were processed, classified. `listed` maps each
-    manifest-listed clip (resolved) to its row and run id; `statuses` holds the confirm
-    status and reason of the clips a run checked; `kept_runs` the remaining run folders and
-    why they remain."""
+    """Everything under root after the runs were processed, classified; the system folders at
+    the root are not looked into. `listed` maps each manifest-listed clip (resolved) to its
+    row and run id; `statuses` holds the confirm status and reason of the clips a run
+    checked; `kept_runs` the remaining run folders and why they remain."""
     leftovers = Leftovers()
     folders_with_files: set[Path] = set()
     all_folders: set[Path] = set()
     run_folder_stats: dict[str, list[int]] = {}
     blocking_by_run: dict[str, int] = {}  # listed clips per run that --delete_partial would leave
     for path in sorted(root.rglob("*")):
+        if path.relative_to(root).parts[0] in SYSTEM_DIRNAMES:
+            continue
         if path.is_dir():
             all_folders.add(path)
             continue

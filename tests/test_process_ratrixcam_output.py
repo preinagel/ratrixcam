@@ -240,6 +240,32 @@ def test_compress_without_run_folders_stops(tmp_path):
     assert "nothing to process" in result.stdout
 
 
+def test_only_run_folders_at_the_source_root_are_found(tmp_path):
+    root = tmp_path / "drive"
+    at_root = root / "ratrixcam_run_metadata" / RUN_ID
+    at_root.mkdir(parents=True)
+    (root / "sub" / "ratrixcam_run_metadata" / "ratrixcam_20250101_110000_ef567890").mkdir(parents=True)
+    (root / ".Trashes" / "501" / "ratrixcam_run_metadata" / "ratrixcam_20250101_120000_00000000").mkdir(parents=True)
+
+    assert process_ratrixcam_output.find_run_metadata_dirs(root) == [at_root]
+    assert process_ratrixcam_output.find_run_metadata_dirs(root / "sub" / "ratrixcam_run_metadata") == []  # none at this root
+
+
+def test_the_leftover_walk_skips_the_system_folders_at_the_source_root(tmp_path):
+    root = tmp_path / "drive"
+    for folder in (".Trashes/501", ".Spotlight-V100", ".fseventsd", ".TemporaryItems", "$RECYCLE.BIN", ".DocumentRevisions-V100"):
+        (root / folder / "empty").mkdir(parents=True)
+        _ = (root / folder / "stray.mp4").write_bytes(b"mp4")
+        _ = (root / folder / "other.bin").write_bytes(b"bin")
+    (root / "ordinary").mkdir()
+    _ = (root / "ordinary" / "stray.mp4").write_bytes(b"mp4")
+
+    leftovers = process_ratrixcam_output.inventory_leftovers(root, {}, {}, {})
+    assert leftovers.videos == [Path("ordinary/stray.mp4")]
+    assert leftovers.ratrixcam_like == [] and leftovers.other_files == 0 and leftovers.other_bytes == 0
+    assert leftovers.other_folders == set() and leftovers.empty_folders == 0
+
+
 # ----------------------------------------------------------------------------- confirm
 
 def run_confirm(
