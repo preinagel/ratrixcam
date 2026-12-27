@@ -26,6 +26,7 @@ from cv2.typing import MatLike
 
 from classify import (
     ACTION_COPY,
+    LOG_FIELDS,
     STATUS_COMPRESSED,
     STATUS_COPIED,
     STATUS_ERROR,
@@ -315,10 +316,27 @@ class MotionResult:
     n_frames_over_threshold: int
     peak_frame: MatLike | None
     peak_frame_number: int | None
+    motion_k: int  # the clip is judged on its motion_k-th highest scored frame
 
 
-def run_motion_detection(input_path: Path, motion_percentile: float, motion_threshold: float) -> MotionResult | None:
-    """Motion detection on one clip. None when the clip has too few frames to score."""
+class CompressionLogger(Logger):
+    """The compression log: the shared columns, then those of this tool alone."""
+
+    motion_k: int | None = None
+
+    def __init__(self, log_path: Path, action_items_path: Path):
+        super().__init__(log_path, action_items_path, [*LOG_FIELDS, "motion_k"])
+
+
+def run_motion_detection(
+    input_path: Path, motion_percentile: float, motion_threshold: float, motion_min_frames: int = 1
+) -> MotionResult | None:
+    """Motion detection on one clip. None when the clip has too few frames to score.
+
+    The clip has motion when its k-th highest scored frame reaches the threshold,
+    that is, when at least k scored frames do. k is the number of frames the
+    percentile leaves at the top, or motion_min_frames where that is more; it is
+    at least 1 and at most the number of scored frames."""
     try:
         start = time.time()
         motion_by_frame, peak_frame, peak_frame_number = detect_motion.motion_scores(
@@ -327,9 +345,13 @@ def run_motion_detection(input_path: Path, motion_percentile: float, motion_thre
         motion_perc = float(np.percentile(motion_by_frame, motion_percentile))
         over_threshold = motion_by_frame >= motion_threshold
         print("     ", float(np.mean(over_threshold)), "of frames reached the motion threshold")
+        n_scored = len(motion_by_frame)
+        k_percentile = round((100 - motion_percentile) / 100 * n_scored)
+        motion_k = min(n_scored, max(1, motion_min_frames, k_percentile))
+        kth_highest = float(np.sort(motion_by_frame)[-motion_k])  # pyright: ignore[reportAny]  # numpy yields untyped scalars
         return MotionResult(
             motion_perc,
-            bool(motion_perc >= motion_threshold),  # a Python bool: the caller tests `is False`
+            kth_highest >= motion_threshold,  # a Python bool: the caller tests `is False`
             time.time() - start,
             float(np.mean(over_threshold)),
             motion_by_frame,
@@ -337,6 +359,7 @@ def run_motion_detection(input_path: Path, motion_percentile: float, motion_thre
             int(over_threshold.sum()),  # pyright: ignore[reportAny]  # numpy reductions are untyped
             peak_frame,
             peak_frame_number,
+            motion_k,
         )
 
     except IndexError:
@@ -460,6 +483,7 @@ def main(
     motion_detection: bool,
     motion_review: bool,
     call_note: str | None = None,
+    motion_min_frames: int = 1,
 ) -> Path | None:
     """(optional motion detection) -> compression, for every clip the manifest(s) list.
     `call_note`, given by a caller such as the ratrixcam wrapper, is printed in place of the
@@ -503,6 +527,7 @@ def main(
         "motion_detection": motion_detection,
         "motion_percentile": motion_percentile,
         "motion_threshold": motion_threshold,
+        "motion_min_frames": motion_min_frames,
         "motion_review": motion_review,
         "n_threads": n_threads,
         "compress_spd": compress_spd,
@@ -537,7 +562,10 @@ def main(
 
         if motion_detection:
             print("motion detection ON: clips with no detected motion will be aggressively compressed")
-            print(f"    threshold {motion_threshold} at the {motion_percentile}th percentile")
+            print(
+                f"    threshold {motion_threshold} at the {motion_percentile}th percentile, "
+                + f"at least {motion_min_frames} scored frame(s)"
+            )
             if motion_review:
                 print(
                     f"motion review ON: peak still for every no-motion clip in {NO_MOTION_STILLS_DIRNAME}/; "
@@ -551,7 +579,7 @@ def main(
         log_path = run_metadata_dir / "compression_log.csv"
         motion_timeseries_path = run_metadata_dir / "motion_timeseries.csv"
 
-        logger = Logger(log_path, run_metadata_dir / "action_items.csv")
+        logger = CompressionLogger(log_path, run_metadata_dir / "action_items.csv")
 
         n_no_motion = 0
         flagged_by_view: Counter[str] = Counter()
@@ -616,7 +644,7 @@ def main(
                 # (6) motion detection -- only when requested
                 found_motion = None
                 if motion_detection:
-                    motion = run_motion_detection(input_path, motion_percentile, motion_threshold)
+                    motion = run_motion_detection(input_path, motion_percentile, motion_threshold, motion_min_frames)
                     # too few frames to score: treated as motion, i.e. the conservative encoding
                     found_motion = True if motion is None else motion.found_motion
                     if motion is not None:
@@ -626,6 +654,7 @@ def main(
                         logger.fract_frames_exceeding = motion.fract_frames_exceeding
                         logger.motion_max = motion.motion_max
                         logger.n_frames_over_threshold = motion.n_frames_over_threshold
+                        logger.motion_k = motion.motion_k
                         if motion_review and not motion.found_motion:
                             n_no_motion += 1
                             assert motion.peak_frame is not None and motion.peak_frame_number is not None  # return_peak=True
@@ -764,7 +793,15 @@ def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
         "--motion_percentile",
         default=99.9,
         type=float,
-        help="with --motion_detection: percentile of the per-frame motion values used as the clip's motion score",
+        help="with --motion_detection: sets k, the rank of the per-frame motion value used as the clip's "
+        + "motion score (its k-th highest): the share of scored frames above this percentile, rounded, at least 1",
+    )
+    _ = parser.add_argument(
+        "--motion_min_frames",
+        default=1,
+        type=int,
+        help="with --motion_detection: the smallest k, i.e. the number of scored frames that must reach "
+        + "--motion_threshold for a clip to count as having motion",
     )
     _ = parser.add_argument(
         "--motion_threshold",

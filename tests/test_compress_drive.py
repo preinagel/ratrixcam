@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 
 from helpers import (
@@ -250,6 +251,16 @@ def test_manifest_crf_is_used_for_motion_clips_and_overridden_for_static_ones(tm
     assert log[fname("10-00-00")]["crf"] == "28"
     assert log[fname("10-01-00")]["crf"] == "40"
     assert log[fname("10-02-00")]["crf"] == "25"
+
+
+@pytest.mark.parametrize("min_frames, k, found", [(1, 1, True), (2, 2, False)])
+def test_motion_is_judged_on_the_kth_highest_frame_not_an_interpolation(monkeypatch, min_frames, k, found):
+    scores = np.array([0.0] * 98 + [0.0005, 0.002])
+    monkeypatch.setattr("detect_motion.motion_scores", lambda *a, **kw: (scores, None, None))
+    motion = compress_drive.run_motion_detection(Path("clip.mp4"), 99.9, 0.0019, min_frames)
+    assert motion is not None
+    assert motion.motion_perc < 0.0019  # the interpolated percentile falls between the top two
+    assert motion.motion_k == k and motion.found_motion is found
 
 
 def test_listed_file_missing_at_source_is_flagged(tmp_path, clips):
