@@ -47,6 +47,7 @@ from manifest import (
     summarize_by_subject_and_view,
     write_summary,
 )
+from progress import Progress, run_timing
 from util import build_output_path, code_version, file_lock, get_codec_nframes, shorten
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the repo root, where ratrixcam_naming lives
@@ -608,6 +609,7 @@ def main(
         "overwrite_compressed": overwrite_compressed,
     })
 
+    progress: Progress | None = None
     try:
         # make sure ffmpeg exists as a shell command
         ffmpeg_cmd = shutil.which("ffmpeg")
@@ -656,6 +658,8 @@ def main(
 
         n_no_motion = 0
         flagged_by_view: Counter[str] = Counter()
+        progress = Progress(len(rows), "compress", log=log_file)
+        progress.start()
         for i, row in enumerate(rows):
             if not wait_for_connectivity(input, output):
                 print(
@@ -835,7 +839,9 @@ def main(
                     logger.append()
                 except Exception as e:
                     print(f"CRITICAL: Failed to write log row for {short(input_path)}: {e}")
+                progress.step()
 
+        progress.close()
         print_summary(
             logger,
             len(rows),
@@ -844,6 +850,7 @@ def main(
             n_no_motion,
             flagged_by_view,
         )
+        print(run_timing(progress.done, progress.elapsed()))
         if not indexed:
             _ = append_index_row(index_path, run_id, summary, motion_detection, motion_threshold)
         return run_metadata_dir
@@ -851,6 +858,8 @@ def main(
     finally:
         # flush and restore stdout/stderr and close the log file, even on an early return
         # or an uncaught exception, so terminal.log ends up complete
+        if progress is not None:
+            progress.close()
         _ = sys.stdout.flush()
         _ = sys.stderr.flush()
         sys.stdout = sys.__stdout__
