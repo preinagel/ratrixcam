@@ -140,6 +140,29 @@ def load_options(options_file: str) -> dict[str, object]:
     return data
 
 
+def set_last_config(options_file: str, path: str | None) -> None:
+    """Keep path in the options file as the config the editor opens on; None removes
+    the key. A file that cannot be written is left as it was: the load or save that
+    led here has succeeded."""
+    try:
+        data = load_options(options_file)
+        if data.get("last_config") == path:
+            return
+        if path is None:
+            del data["last_config"]
+        else:
+            data["last_config"] = path
+        write_json(options_file, data)
+    except OSError:
+        pass
+
+
+def last_config(options_file: str) -> str:
+    """The recorded config's path, or "" when none is recorded or the file is gone."""
+    path = load_options(options_file).get("last_config")
+    return path if isinstance(path, str) and os.path.isfile(path) else ""
+
+
 def config_text(data: dict[str, object]) -> str:
     """The config as written: keys in FILE_KEY_ORDER, one camera per line, like the
     hand-written configs."""
@@ -295,6 +318,9 @@ class EditorHandler(SimpleHTTPRequestHandler):
             data["fresh"] = json.loads(json.dumps(FRESH_FORM))  # a copy: the form may edit what it gets
             self.send_json(data)
             return
+        if path == "/api/last-config":
+            self.send_json({"path": last_config(self.options_file)})
+            return
         if path == "/api/config":
             target = expand(self.query().get("path", ""))
             if not os.path.isfile(target):
@@ -307,7 +333,11 @@ class EditorHandler(SimpleHTTPRequestHandler):
             except (OSError, ValueError) as e:
                 self.send_json({"path": target, "exists": True, "error": str(e)})
                 return
-            self.send_json({"path": target, "exists": True, "config": data, "problems": check_config(data)})
+            answer: dict[str, object] = {"path": target, "exists": True, "config": data, "problems": check_config(data)}
+            # probe=1 only asks what is there (before a save): not a load
+            if self.query().get("probe") != "1" and isinstance(data, dict):
+                set_last_config(self.options_file, target)
+            self.send_json(answer)
             return
         super().do_GET()
 
@@ -315,12 +345,15 @@ class EditorHandler(SimpleHTTPRequestHandler):
         path = unquote(urlsplit(self.path).path)
         if path == "/api/options":
             if self.query().get("reset") == "1":
-                fresh = {
+                fresh: dict[str, object] = {
                     "machine_id": machine_id(),
                     "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "options": {k: list(v) for k, v in SHIPPED_OPTIONS.items()},
                     "presets": dict(PRESETS),
                 }
+                held = load_options(self.options_file)
+                if "last_config" in held:  # not a legal value: a reset keeps it
+                    fresh["last_config"] = held["last_config"]
                 write_json(self.options_file, fresh)
                 self.send_json({"ok": True})
                 return
@@ -335,6 +368,11 @@ class EditorHandler(SimpleHTTPRequestHandler):
             data["machine_id"] = machine_id()  # saving from this machine binds the file to it
             for key in ("machine_id_now", "machine_mismatch", "options_file", "fresh", "machine_name"):  # added by GET, not stored
                 _ = data.pop(key, None)
+            # only loads, saves and New change last_config: the page's copy may be old
+            _ = data.pop("last_config", None)
+            held = load_options(self.options_file)
+            if "last_config" in held:
+                data["last_config"] = held["last_config"]
             write_json(self.options_file, data)
             self.send_json({"ok": True})
             return
@@ -378,7 +416,15 @@ class EditorHandler(SimpleHTTPRequestHandler):
             except OSError as e:
                 self.send_json({"ok": False, "problems": [f"could not write {target}: {e.strerror or e}"]}, HTTPStatus.BAD_REQUEST)
                 return
+            set_last_config(self.options_file, target)
             self.send_json(reply)
+            return
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_DELETE(self) -> None:
+        if unquote(urlsplit(self.path).path) == "/api/last-config":
+            set_last_config(self.options_file, None)
+            self.send_json({"ok": True})
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 

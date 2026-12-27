@@ -5,6 +5,7 @@
 // enters the list only through the "Add new..." dialog, which checks it first.
 
 const POSITIONS = ["A", "B", "C", "D", "E", "F", "G", "H"];
+const DEFAULT_PATH = "~/Desktop/camera_config.json"; // the fresh form's path box
 const ADD = "__add__";
 const NONE = "__none__"; // the menu entry of a field that allows the empty string: saved as "", distinct from "not chosen"
 
@@ -413,6 +414,7 @@ async function loadFile() {
   if (!data.exists) { setStatus(`${data.path} does not exist; Save will create it`, ""); return; }
   if (data.error) { setStatus(`Could not read ${data.path}: ${data.error}`, "error"); return; }
   const src = data.config;
+  if (!src || typeof src !== "object" || Array.isArray(src)) { setStatus(`Could not read ${data.path}: not a config`, "error"); return; }
   const c = emptyConfig();
   for (const f of [...RUN_FIELDS, ...ADVANCED_FIELDS]) if (f.key !== "default_resolution" && src[f.key] !== undefined) c[f.key] = src[f.key];
   if (src.default_cam_exposure !== undefined) c.default_cam_exposure = src.default_cam_exposure;
@@ -436,11 +438,34 @@ async function saveFile() {
   if (!path) { setStatus("Enter a file path first", "error"); return; }
   const found = problems();
   if (found.length) { setStatus(`Not saved: ${found.length} problem${found.length === 1 ? "" : "s"} listed below`, "error"); return; }
-  const { data: probe } = await api("GET", `/api/config?path=${encodeURIComponent(path)}`);
+  const { data: probe } = await api("GET", `/api/config?path=${encodeURIComponent(path)}&probe=1`);
   if (probe.exists && !confirm(`${probe.path} exists. Overwrite it?`)) { setStatus("Not saved", ""); return; }
   const { ok, data } = await api("PUT", `/api/config?path=${encodeURIComponent(path)}`, fileObject());
   if (ok) setStatus(`Saved ${data.path}` + (data.previous ? `; previous version kept as ${data.previous}` : "") + (data.previous_error ? `; ${data.previous_error}` : ""), "ok");
   else setStatus(`Not saved: ${(data.problems || ["unknown error"]).join("; ")}`, "error");
+}
+
+// the fresh form with the default path; also what the page shows before any load
+function showFresh() {
+  state.config = emptyConfig();
+  el("file-path").value = DEFAULT_PATH;
+  buildForm();
+  render();
+  setStatus("");
+}
+
+// back to the fresh form, and the next open starts fresh too
+async function newFile() {
+  showFresh();
+  await api("DELETE", "/api/last-config");
+}
+
+// on open: the config last loaded or saved, if the server still finds its file
+async function loadLast() {
+  const { data } = await api("GET", "/api/last-config");
+  if (!data.path) return;
+  el("file-path").value = data.path;
+  await loadFile();
 }
 
 // ---------- the legal-values panel ----------
@@ -563,10 +588,8 @@ async function heartbeat() {
 async function main() {
   setInterval(heartbeat, HEARTBEAT_S * 1000);
   await loadOptions();
-  state.config = emptyConfig();
-  el("file-path").value = "~/Desktop/camera_config.json";
-  buildForm();
-  render();
+  showFresh();
+  el("new").addEventListener("click", newFile);
   el("load").addEventListener("click", loadFile);
   el("save").addEventListener("click", saveFile);
   el("add-camera").addEventListener("click", () => { state.config.cameras.push(emptyCamera()); buildCameraRows(); render(); });
@@ -574,6 +597,7 @@ async function main() {
   el("manage-close").addEventListener("click", () => { el("manage").hidden = true; });
   el("manage-reset").addEventListener("click", resetValues);
   el("file-path").addEventListener("keydown", (e) => { if (e.key === "Enter") loadFile(); });
+  await loadLast();
 }
 
 main();
