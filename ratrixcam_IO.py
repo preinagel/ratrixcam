@@ -353,6 +353,11 @@ def create_recording_window(state: State, bgcolor: str, config: Config, viewer_a
         command=stop_recording,
     ).pack(padx=32, pady=(0, 20))
 
+    # on top, so that a full-screen viewer does not hide the Stop button
+    _ = window.attributes("-topmost", True)  # pyright: ignore[reportUnknownMemberType]  # untyped in the stubs
+    if sys.platform == "darwin":
+        window.lift()  # pyright: ignore[reportUnknownMemberType]  # untyped in the stubs
+
     return window
 
 
