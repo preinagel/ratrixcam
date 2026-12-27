@@ -437,7 +437,7 @@ def print_summary(
             by_view = ", ".join(f"{view} {n}" for view, n in sorted(flagged_by_view.items())) if n_flagged else ""
             print(
                 f"    flagged for review (>= 1 sampled frame at the threshold): {n_flagged}"
-                + (f" ({by_view}) -> {MOTION_REVIEW_FILENAME}; time series kept for these" if n_flagged else "")
+                + (f" ({by_view}) -> {MOTION_REVIEW_FILENAME}" if n_flagged else "")
             )
     else:
         print("motion detection: off")
@@ -541,10 +541,10 @@ def main(
             if motion_review:
                 print(
                     f"motion review ON: peak still for every no-motion clip in {NO_MOTION_STILLS_DIRNAME}/; "
-                    + "time series kept for motion clips and for no-motion clips with any sampled frame at the threshold"
+                    + "time series kept for every scored clip"
                 )
             else:
-                print("motion review OFF: no stills; time series kept for every clip")
+                print("motion review OFF: no stills; time series kept for every scored clip")
         else:
             print("motion detection OFF: all clips will be compressed at their manifest crf regardless of motion")
 
@@ -626,7 +626,6 @@ def main(
                         logger.fract_frames_exceeding = motion.fract_frames_exceeding
                         logger.motion_max = motion.motion_max
                         logger.n_frames_over_threshold = motion.n_frames_over_threshold
-                        flagged = False
                         if motion_review and not motion.found_motion:
                             n_no_motion += 1
                             assert motion.peak_frame is not None and motion.peak_frame_number is not None  # return_peak=True
@@ -657,8 +656,7 @@ def main(
                                         "still_path": still,
                                     },
                                 )
-                        if motion.found_motion or flagged or not motion_review:
-                            append_motion_timeseries(motion_timeseries_path, input_path.name, motion.motion_by_frame)
+                        append_motion_timeseries(motion_timeseries_path, input_path.name, motion.motion_by_frame)
                 # (7) choose the encoding: if motion detection is in use, a motionless clip gets the
                 # fixed aggressive setting; otherwise, or when motion was detected, the CRF comes
                 # from the manifest (DEFAULT_CRF if the row has none)
@@ -782,9 +780,9 @@ def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="with --motion_detection: save the highest-scoring frame of every no-motion clip as a still "
-        + "in the run's no_motion_stills/ folder, and keep the motion time series only for motion clips and "
-        + "for no-motion clips in which at least one sampled frame reaches --motion_threshold (listed in "
-        + "motion_review.csv). --no-motion_review: no stills, time series for every clip",
+        + "in the run's no_motion_stills/ folder, and list the no-motion clips in which at least one sampled "
+        + "frame reaches --motion_threshold in motion_review.csv. --no-motion_review: no stills and no "
+        + "motion_review.csv. The motion time series is kept for every scored clip either way",
     )
     _ = parser.add_argument(
         "--n_threads",
