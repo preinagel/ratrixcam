@@ -33,6 +33,9 @@ CONSERVATIVE_PERCENTILE = 90
 # unmeasured 10-s allowance for the clock close, the copy and the flush; any
 # similar value would do
 CLIP_SETTLE_S = 13
+# a clip in temp modified this recently counts as open: well over the time
+# between a writer's flushes to the file, and well under CLIP_SETTLE_S
+OPEN_CLIP_WINDOW_S = 5
 
 
 class WriteRateEstimate:
@@ -233,17 +236,21 @@ class StatusWriter:
         rate = self.rate
         save = self._drive(self.config.save_path, rate)
         temp = self._drive(self.config.temp_path, rate)
-        clips, largest = self._clips_in_temp()
+        clips, largest, recent = self._clips_in_temp()
         if save["found"]:
             reason = self._probe()
             free = save["free_bytes"]
-            clip = largest if largest > 0 else rate * self.config.time_slice
+            # the largest clip in temp may still be growing, so never less than
+            # one camera's share of the rig's rate over a clip length
+            clip = max(largest, rate / len(self.write_rate.names) * self.config.time_slice)
             accepting = reason is None and isinstance(free, int) and free >= clip * self._space_factor()
         else:
             accepting = False
         save["accepting_clips"] = accepting
-        # beyond the one clip each camera has open while it runs
-        temp["clips_waiting"] = max(0, clips - len(self.config.cameras)) if cameras_alive else clips
+        # beyond the open clips: the recently modified ones, one per camera at
+        # most, since a clip just closed is recent too
+        open_clips = min(recent, len(self.config.cameras)) if cameras_alive else 0
+        temp["clips_waiting"] = clips - open_clips
         self._report_transitions(bool(save["found"]), accepting)
         return {
             "schema": SCHEMA,
@@ -286,9 +293,11 @@ class StatusWriter:
             "seconds_until_full": round(seconds_until_full(usage.free, rate)),
         }
 
-    def _clips_in_temp(self) -> tuple[int, int]:
-        """(number of clips in the per-camera folders, size of the largest)."""
-        count = largest = 0
+    def _clips_in_temp(self) -> tuple[int, int, int]:
+        """(number of clips in the per-camera folders, size of the largest, number
+        modified within the last OPEN_CLIP_WINDOW_S seconds)."""
+        count = largest = recent = 0
+        modified_after = time.time() - OPEN_CLIP_WINDOW_S
         temp = Path(self.config.temp_path)
         skip = (temp_run_metadata_dir(self.config.temp_path), Path(stills_dir(self.config.temp_path)))
         try:
@@ -297,14 +306,15 @@ class StatusWriter:
                     continue
                 for clip in folder.glob(f"*{VIDEO_EXT}"):
                     try:
-                        size = clip.stat().st_size
+                        info = clip.stat()
                     except OSError:
                         continue
                     count += 1
-                    largest = max(largest, size)
+                    largest = max(largest, info.st_size)
+                    recent += info.st_mtime >= modified_after
         except OSError:
             pass
-        return count, largest
+        return count, largest, recent
 
     @staticmethod
     def _space_factor() -> int:
