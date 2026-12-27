@@ -73,6 +73,13 @@ function fmtHMS(d) {
   return `${fmtHM(d)}:${pad2(d.getSeconds())}`;
 }
 
+// a time of an event: today as clock(d) gives it, any other day as date and
+// time to the minute
+function fmtWhen(d, clock = fmtHM, now = new Date()) {
+  if (d.toDateString() === now.toDateString()) return clock(d);
+  return `${MONTHS[d.getMonth()]} ${d.getDate()} ${fmtHM(d)}`;
+}
+
 function fmtDHM(seconds) {
   if (seconds == null || !isFinite(seconds)) return "";
   seconds = Math.max(0, seconds);
@@ -283,7 +290,7 @@ function updateStills(entries) {
     cam.offline = offline;
     if (entry && entry.mtime !== cam.stillMtime && !offline) loadStill(cam, entry.mtime);
     // "updated", not "still": the file may be the offline image the camera program put there
-    cam.tile.querySelector(".seen").textContent = cam.lastSeen ? `updated ${fmtHMS(cam.lastSeen)}` : "no still yet";
+    cam.tile.querySelector(".seen").textContent = cam.lastSeen ? `updated ${fmtWhen(cam.lastSeen, fmtHMS)}` : "no still yet";
   }
 }
 
@@ -449,7 +456,7 @@ function renderBanners() {
   const banners = [];
   if (state.shutdown) {
     // the program is stopping or has stopped: its drive warnings no longer apply
-    const when = state.shutdown.since ? fmtHM(state.shutdown.since) : "start";
+    const when = state.shutdown.since ? fmtWhen(state.shutdown.since) : "start";
     const kind = state.shutdown.kind;
     if (kind === "stopping") banners.push({ cls: "info", head: `Recording stopped at ${when}`, body: "Shutting down" });
     else if (kind === "aborted") banners.push({ cls: "info", head: `Run aborted at ${when}`, body: "" });
