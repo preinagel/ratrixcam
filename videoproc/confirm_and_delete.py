@@ -32,6 +32,7 @@ from classify import (
 )
 from compress_drive import append_index_row, start_terminal_log, write_settings
 from manifest import SUMMARY_FILENAME, ManifestError, read_manifests, summarize_by_subject_and_view, write_summary
+from progress import Progress, run_timing
 from util import build_output_path, code_version, get_codec_nframes, shorten
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the repo root, where ratrixcam_naming lives
@@ -274,6 +275,7 @@ def main(
         "delete_partial": delete_partial,
     })
 
+    progress: Progress | None = None
     try:
         if decode and shutil.which("ffmpeg") is None:
             print("Cannot find ffmpeg (needed for --decode)!")
@@ -299,6 +301,8 @@ def main(
         now = time.time()
         source_resolved = source.resolve()
         print(f"checking {len(listed)} listed clip(s); only exceptions are printed")
+        progress = Progress(len(listed), "check", log=log_file)
+        progress.start()
         for i, listed_row in enumerate(listed, 1):
             input_path = source / listed_row.path
             row = new_row(input_path)
@@ -365,9 +369,16 @@ def main(
             except Exception as e:  # noqa: BLE001  # one bad clip must not end the run; the error is recorded on its row
                 row.update(status=STATUS_ERROR, action_item=True, error=str(e), deletable=False)
                 print(f"    ERROR {short(input_path)}: {e}")
+            finally:
+                progress.step()
 
+        progress.close()
         write_rows(rows, log_path, action_items_path)
         print_summary(rows, len(listed), min_age_hours, False, short(action_items_path))
+
+        def print_timing() -> None:
+            """Closes the last summary of the run, before any typed confirmation."""
+            print(run_timing(len(listed), time.time() - now))
 
         def outcome(n_deleted: int = 0) -> Outcome:
             unresolved = sum(1 for r in rows if r["status"] == STATUS_MISSING_SOURCE and not r["destination_codec"])
@@ -384,14 +395,18 @@ def main(
                 f"\nREFUSING to delete: {n_not_deletable} file(s) are not verified deletable "
                 + "and --delete_partial is not set. Decode check skipped."
             )
+            print_timing()
             return outcome()
         if not delete and not decode:
+            print_timing()
             print("\nReport only: --delete not set, nothing was deleted.")
             return outcome()
 
         # ---- pass 2: full decode of the candidates ----
         if decode:
             print(f"\ndecoding {len(candidates)} destination file(s) with ffmpeg ...")
+            progress = Progress(len(candidates), "decode", log=log_file)
+            progress.start()
             for i, r in enumerate(candidates, 1):
                 ok, err = decode_check(Path(str(r["output_path"])))
                 r["decode_ok"] = ok
@@ -406,9 +421,12 @@ def main(
                     print(f"    FLAGGED {short(str(r['input_path']))}: decode failed")
                 if i % 100 == 0 or i == len(candidates):
                     print(f"    decoded {i}/{len(candidates)}")
+                progress.step()
+            progress.close()
             write_rows(rows, log_path, action_items_path)
             print_summary(rows, len(listed), min_age_hours, True, short(action_items_path))
 
+        print_timing()
         if not delete:
             print("\nReport only: --delete not set, nothing was deleted.")
             return outcome()
@@ -426,6 +444,8 @@ def main(
         return outcome(delete_sources(source, deletable, run_dir, short))
 
     finally:
+        if progress is not None:
+            progress.close()
         _ = sys.stdout.flush()
         _ = sys.stderr.flush()
         sys.stdout = sys.__stdout__

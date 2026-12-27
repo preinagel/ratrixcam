@@ -3,6 +3,7 @@ source/destination tree. run1/run2/run3 are the three sequential runs described 
 test brief; each test function checks one outcome from the already-completed run."""
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -456,6 +457,21 @@ def test_manifest_missing_a_required_column_stops_the_run(tmp_path, clips):
     assert result.returncode == 0, result.stderr
     assert "ERROR" in result.stdout and "missing column(s) view" in result.stdout
     assert not (latest_run_dir(dest_root, "compression_") / "compression_log.csv").exists()
+
+
+def test_the_run_summary_ends_with_the_clip_count_total_time_and_rate(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["C30"], source_root, "10-00-00")
+    _ = place_clip(clips["C30"], source_root, "10-01-00")
+    result = run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4"])
+    assert result.returncode == 0, result.stderr
+    wanted = re.compile(r"2 clips in \d+:\d\d:\d\d, \d+\.\d clips/min")
+    timing = [line for line in result.stdout.splitlines() if wanted.fullmatch(line)]
+    assert len(timing) == 1
+    assert result.stdout.index("==== run summary ====") < result.stdout.index(timing[0])
+    assert timing[0] in (latest_run_dir(dest_root, "compression_") / "terminal.log").read_text()
+    assert "\r" not in result.stdout
 
 
 def test_a_path_listed_twice_is_processed_once(tmp_path, clips):

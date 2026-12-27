@@ -4,6 +4,7 @@ mutations described in the test brief. Scenario C and the source/destination-nes
 use their own independent, minimal layouts."""
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -120,6 +121,27 @@ def test_confirm_listed_file_missing_at_source_is_flagged_but_does_not_block_del
     assert "REFUSING" not in result.stdout
     assert not source_path(source_root, "10-00-00").exists()  # the verified clip was deleted anyway
     assert len(read_rows(run_dir / "deletion_log.csv")) == 1
+
+
+@pytest.mark.parametrize("extra, delete", [
+    (["--no-decode"], False),  # report only
+    (["--decode"], False),
+    (["--decode"], True),
+    (["--min_age_hours", "24"], True),  # refused: nothing is decoded
+])
+def test_confirm_prints_the_clip_count_total_time_and_rate_once(tmp_path, clips, extra, delete):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["C30"], source_root, "10-00-00")
+    _ = place_clip(clips["C30"], source_root, "10-01-00")
+    assert run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4"]).returncode == 0
+    result = run_confirm_and_delete(source_root, dest_root, extra_args=["--min_age_hours", "0", *extra], delete=delete)
+    assert result.returncode == 0, result.stderr
+    wanted = re.compile(r"2 clips in \d+:\d\d:\d\d, \d+\.\d clips/min")
+    timing = [line for line in result.stdout.splitlines() if wanted.fullmatch(line)]
+    assert len(timing) == 1
+    assert result.stdout.rindex("==== verification summary ====") < result.stdout.index(timing[0])
+    assert "\r" not in result.stdout
 
 
 def test_confirm_copied_clip_ages_from_the_copy_under_the_default_min_age(tmp_path, clips):
