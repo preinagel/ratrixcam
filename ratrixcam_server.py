@@ -19,7 +19,7 @@ from cv2.typing import MatLike
 from pydantic import BaseModel
 
 from ratrixcam_manifest import ManifestMetadata
-from ratrixcam_naming import FRAME_TIMES_SUFFIX, camera_name, clip_filename, frame_times_filename, still_path
+from ratrixcam_naming import camera_name, clip_filename, frame_times_filename, shorten_path, still_path
 from ratrixcam_utils import (
     CAMERA_LAUNCH_PAUSE,
     Calibration,
@@ -42,8 +42,12 @@ TRANSFER_RETRY_WINDOW: float = 180  # seconds of silent retrying before a clip i
                                     # planned SSD swap (eject, unplug, plug in, mount) without a frame lost; the
                                     # cameras' final transfers at stop wait this long on a missing or full drive,
                                     # so it must stay well under the 10-minute shutdown kill timeout
-TRANSFER_SPACE_FACTOR = 10  # free space required at the destination, as a multiple of the clip's size;
-                            # generous so that the cameras' near-simultaneous transfers all fit or all wait
+# free space required at the destination, as a multiple of the clip's size;
+# generous so that the cameras' near-simultaneous transfers all fit or all
+# wait: eight cameras close their clips within seconds of each other and each
+# checks the same free figure, so ten covers them all with a margin; not
+# measured
+TRANSFER_SPACE_FACTOR = 10
 
 
 def move_file(
@@ -58,8 +62,9 @@ def move_file(
     naming it, and the shutdown cleanup finds such clips by listing temp and re-requests them
     through this same function with its own pause and retry_window (those clips were closed
     long ago, and the drive was checked just before). The clip's frame-time file travels
-    through the same function in its own process and gives no line when it is left in temp:
-    it stays beside its clip, whose WARNING is the one line. Nothing is created unless save_root
+    through the same function in its own process, with a WARNING of its own when it is left
+    in temp: its clip may have arrived without it. A partial copy that cannot be removed from
+    the destination at that point gets a WARNING too. Nothing is created unless save_root
     exists, so a vanished mount point never gets a folder of the same name on the system disk.
     Returns:
         True if the clip was moved
@@ -87,13 +92,12 @@ def move_file(
         if problem == SUPERSEDED:
             return False  # final, already reported: the drive keeps its larger clip, this copy stays in temp under another name
         if time.monotonic() >= deadline:
+            partial = out_file + PARTIAL_SUFFIX
             try:
-                if os.path.exists(out_file + PARTIAL_SUFFIX):
-                    os.remove(out_file + PARTIAL_SUFFIX)  # no partial copies at the destination
-            except OSError:
-                pass
-            if name.endswith(FRAME_TIMES_SUFFIX):
-                return False  # a frame-time file stays beside its clip, whose warning is the one line
+                if os.path.exists(partial):
+                    os.remove(partial)  # no partial copies at the destination
+            except OSError as e:
+                print(f"WARNING: partial copy {shorten_path(partial, [(save_root, '<save>')])} could not be removed ({e.strerror or e})")
             print(f"WARNING: {name} left in temp after {tries} {'try' if tries == 1 else 'tries'}: {problem}")
             return False
         time.sleep(TRANSFER_RETRY_DELAY)
@@ -465,10 +469,11 @@ def write_frame(writer: cv2.VideoWriter, frame: MatLike, params: CameraParams, s
 
     font = cv2.FONT_HERSHEY_PLAIN
     font_scale = params.height / 480
+    thickness = max(1, round(font_scale))  # strokes grow with the letters
 
     def draw(text: str, x: int, y: int) -> None:
         # white text, anti-aliased, positioned as a fraction of the frame size
-        _ = cv2.putText(frame, text, (x, y), font, font_scale, (255, 255, 255), thickness=1, lineType=cv2.LINE_AA)
+        _ = cv2.putText(frame, text, (x, y), font, font_scale, (255, 255, 255), thickness=thickness, lineType=cv2.LINE_AA)
 
     draw(overlay_text, math.ceil(0.015 * params.width), math.floor(0.97 * params.height))  # bottom left
     draw(date_text, math.floor(0.8 * params.width), math.floor(0.94 * params.height))  # bottom right, upper line
@@ -812,6 +817,8 @@ def run(
                 current_datetime,
                 FrameTimes(os.path.join(temp_dir, frame_times_filename(current_file_name))),
             )
+            if not writer_state.writer.isOpened():
+                print(f"WARNING: {os.path.join(temp_dir, current_file_name)}: could not open the clip for writing")
             print(f"Cam_server: Camera {params.name} will now stream to {current_file_name}")
         else:
             gap = now - slot_time

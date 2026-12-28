@@ -5,7 +5,10 @@ arrivals is filled slot by slot, and a silent camera is given up on by the clock
 
 import csv
 import multiprocessing
+import time
 from datetime import datetime
+from multiprocessing import Process
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -46,12 +49,36 @@ class FakeWriter:
     def frames(self) -> int:
         return len(self.written)
 
+    def isOpened(self) -> bool:
+        return True
+
     def write(self, frame: npt.NDArray[np.uint8]) -> None:
         self.written.append(frame.copy())
 
     def release(self) -> None:
         with open(self.path, "wb") as f:
             _ = f.write(b"clip" * self.frames)
+
+
+# Stands in for the time module in the server and in the fake camera: time
+# passes only when one of them sleeps, so a pause of the machine running the
+# tests changes nothing. Each sleep overruns a little, as a real one does,
+# so that a limit slept up to is passed and not met to a rounding error.
+class FakeClock:
+    EPOCH: float = 1_767_348_000.0  # what time() starts from
+    OVERRUN: float = 0.0001  # seconds
+
+    def __init__(self):
+        self.now: float = 0.0
+
+    def time(self) -> float:
+        return self.EPOCH + self.now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds + self.OVERRUN
 
 
 def run_server(
@@ -62,10 +89,22 @@ def run_server(
     (the 3-s warm-up takes the first 150), with 1-s clips, optionally silent for a while
     after given frames; the config and the writers it opened. The end of the frames looks
     like a freeze to the server, so the give-up is short unless a test needs a longer one,
-    and the last clip of every run is filled to its boundary."""
+    and the last clip of every run is filled to its boundary. The server and the camera share
+    a fake clock until the capture loop has ended."""
     config, _ = make_config(tmp_path)
     config = config.model_copy(update={"time_slice": 1})
     FakeWriter.opened = []
+    clock = FakeClock()
+    monkeypatch.setattr(server, "time", clock)
+    monkeypatch.setattr("test_camera_measure.time", clock)
+    wait_for_transfers = server.wait_for_transfers
+
+    # the transfers are real processes: the wait for them takes real time
+    def wait_in_real_time(processes: list[Process], abort_event: Event | None) -> tuple[int, int]:
+        monkeypatch.setattr(server, "time", time)
+        return wait_for_transfers(processes, abort_event)
+
+    monkeypatch.setattr(server, "wait_for_transfers", wait_in_real_time)
     monkeypatch.setattr("ratrixcam_server.cv2.VideoCapture", lambda index: OpenableFakeCapture(fps=50, width=64, height=48, frames=frames, silences=silences))
     monkeypatch.setattr("ratrixcam_server.cv2.VideoWriter", FakeWriter)
     monkeypatch.setattr(server, "GIVE_UP_SECONDS", give_up)
@@ -169,8 +208,7 @@ def test_a_freeze_is_filled_as_it_goes_and_the_boundary_inside_it_closes_the_cli
     kinds = [r["kind"] for r in frozen]
     arrived = kinds.count("frame")
     assert 20 <= arrived <= 30 and kinds.count("duplicate") == 1 and 18 <= kinds.count("blank") <= 30  # filled to the 1-s boundary
-    assert 47 <= len(kinds) <= 56  # about a second of slots at 50 fps, arrived and fillers together (the fake camera
-    # hands out a small backlog from the warm-up without waiting, so the arrived part can run a little over)
+    assert 47 <= len(kinds) <= 56  # about a second of slots at 50 fps, arrived and fillers together
     assert kinds[-1] in ("blank", "duplicate")  # the clip ended inside the silence
     assert all(r["kind"] == "frame" for r in clips[1][:5])  # the next clip starts at the resumed frame, no filler before it
     assert f"delivered {arrived} frames in 1.0 s" in out  # the watch counts arrived frames, not written ones
@@ -204,6 +242,26 @@ def test_a_camera_without_an_entry_is_said_and_measured_instead(monkeypatch: pyt
     assert writers and all(48 < w.fps < 52 for w in writers)
 
 
+def test_a_clip_whose_writer_did_not_open_is_reported_once_and_the_loop_goes_on(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    def not_opened(_writer: FakeWriter) -> bool:
+        return False
+
+    monkeypatch.setattr(FakeWriter, "isOpened", not_opened)
+    _, writers = run_server(monkeypatch, tmp_path, frames=270)
+    out = capsys.readouterr().out
+    assert len(writers) >= 2  # the loop went on to the next clip
+    assert out.count("could not open the clip for writing") == len(writers)
+    for w in writers:
+        assert out.count(f"WARNING: {w.path}: could not open the clip for writing\n") == 1
+        assert w.frames > 0  # the frames are still handed to the writer
+    assert "shutdown complete" in out
+
+
+def test_a_clip_whose_writer_opened_is_not_reported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    _, writers = run_server(monkeypatch, tmp_path, frames=190)
+    assert writers and "could not open the clip" not in capsys.readouterr().out
+
+
 def test_the_frame_handed_to_the_writer_carries_the_overlay():
     """write_frame draws onto the frame it is given; a frame of zeros comes back with white pixels."""
     written: list[object] = []
@@ -217,3 +275,20 @@ def test_the_frame_handed_to_the_writer_carries_the_overlay():
     server.write_frame(cast(cv2.VideoWriter, cast(object, Writer())), frame, params, datetime(2026, 1, 2, 3, 4, 5), "text")
     assert len(written) == 1 and written[0] is frame
     assert bool(frame.any())  # the text, anti-aliased, is the only thing on it
+
+
+@pytest.mark.parametrize(("width", "height", "expected"), [(640, 480, 1), (1920, 1080, 2)])
+def test_the_overlay_strokes_thicken_with_the_frame_height(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, width: int, height: int, expected: int):
+    used: list[int] = []
+
+    def fake_put_text(frame: object, *_args: object, thickness: int, lineType: int) -> object:
+        _ = lineType
+        used.append(thickness)
+        return frame
+
+    monkeypatch.setattr("ratrixcam_server.cv2.putText", fake_put_text)
+    params = server.CameraParams(name="subj001_cam1", width=width, height=height, fps=30, cam_exposure=0.0, crf=25)
+    frame: npt.NDArray[np.uint8] = np.zeros((height, width, 3), dtype=np.uint8)
+    writer = FakeWriter(str(tmp_path / "clip.mp4"), 0, 30.0, (width, height))
+    server.write_frame(cast(cv2.VideoWriter, cast(object, writer)), frame, params, datetime(2026, 1, 2, 3, 4, 5), "text")
+    assert used == [expected] * 3  # the label, the date and the time

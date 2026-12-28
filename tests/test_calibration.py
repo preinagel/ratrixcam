@@ -145,6 +145,10 @@ SMOOTH = [(level, 1.0) for level in range(40, 200)]
 
 
 def test_the_pile_up_rule_on_synthetic_histograms():
+    """A pile-up is a spike of pixels at one end of a picture's histogram (clipping at the
+    camera's ceiling or floor); the calibration records it because clipped pictures lose
+    detail. The rule, its parameters and how they were checked are explained in the comment
+    block above pile_up in ratrixcam_calibrate.py."""
     pile_244 = SMOOTH + [(243, 1.0), (244, 25.0), (245, 12.0)] + [(level, 0.01) for level in range(247, 256)]
     top = calibrate.pile_up(shares(pile_244), "top")
     assert top.found and top.level == 244 and top.edge == 243 and top.ratio is None  # found despite stray pixels above it; nothing in the window

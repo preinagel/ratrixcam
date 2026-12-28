@@ -9,6 +9,7 @@ folder, without the run id; at shutdown it moves whole to the save drive under t
         <config filename>           copy of the config file given with -c, same name, taken at Start Recording
         notes.txt                   template for the human's notes
         manifests/                  <camera name>_manifest.csv, one row per clip the camera closed
+        manifests/summary_by_subj_and_view.csv   first and last clip start and clip count per camera, written at shutdown
         stills/                     the per-camera status stills as they were at shutdown (from <temp_path>/status/)
         <anything else>             other files found in the temp folder at shutdown
         terminal_<run_id>.log       verbatim terminal output of the whole run; lives in <temp_path> until the end

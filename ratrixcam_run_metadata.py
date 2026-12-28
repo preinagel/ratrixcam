@@ -27,7 +27,9 @@ from ratrixcam_naming import (
     RUN_METADATA_DIRNAME,
     STILLS_DIRNAME,
     VIDEO_EXT,
+    camera_name,
     code_version,
+    manifest_filename,
     parse_manifest_warning,
     run_id,
     run_metadata_dir,
@@ -44,8 +46,17 @@ END_PAUSE_INTERVALS = 2.5  # preview intervals the shutdown waits after the fina
 RE_REQUEST_RETRY_WINDOW = 15  # seconds a re-requested transfer keeps retrying at cleanup: long enough for a
                               # glitch, not for a drive swap; save_drive_problem has just passed when the
                               # cleanup starts, so what fails here is a glitch or permanent
-STOP_SPACE_FACTOR = 11  # free space a stop requires beyond everything in temp: the largest clip there, this
-                        # many times over, so that the clips still open at the stop click fit as well
+# free space a stop requires beyond everything in temp: the largest clip there,
+# this many times over, so that the clips still open at the stop click fit as
+# well. 11 = the server's TRANSFER_SPACE_FACTOR (10, what each final transfer's
+# own check demands) plus one clip of growth for the clips still open; design
+# intent, not measured
+STOP_SPACE_FACTOR = 11
+# the per-camera run summary: name, columns and time format are those of the
+# summary videoproc writes per compression run, so the two compare directly
+SUMMARY_FILENAME = "summary_by_subj_and_view.csv"
+SUMMARY_FIELDS = ["subjID", "view", "start", "end", "file_count"]
+SUMMARY_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
 def save_drive_problem(config: Config) -> str | None:
@@ -233,6 +244,7 @@ class RunMetadata:
     def collect_at_shutdown(self, abort: bool = False) -> None:
         """After the cameras have stopped: add to the per-camera manifests every row the
         cameras reported they could not write (read back from this run's terminal log);
+        write the per-camera run summary beside the manifests (_write_run_summary);
         re-request the transfer of every clip still in temp that has a manifest row, and
         delete those without one that are not video (_settle_stranded_clips); gather the
         status stills, every loose file in temp (screenshots, anything the user dropped
@@ -261,6 +273,7 @@ class RunMetadata:
         else:
             print(f"Collecting the run metadata as {RUN_METADATA_DIRNAME}/{self.run_id}")
             self._add_unwritten_manifest_rows()
+            self._write_run_summary()
             _, left = self._settle_stranded_clips()
             if self._gather_into_run_folder():
                 moved = self._move_run_folder_to_save()
@@ -516,6 +529,9 @@ class RunMetadata:
                     target = _free_name(self.temp_run_dir, entry.name)
                     _ = shutil.move(str(entry), str(target))
                     print(f"WARNING: folder {entry.name} with {count} file(s) moved into the run metadata folder")
+                    # each names a clip whose frame times are not in its day folder
+                    for f in sorted(target.rglob(f"*{FRAME_TIMES_SUFFIX}")):
+                        print(f"Frame-time file {f.name} not transferred; it is in the run metadata folder as {f.relative_to(self.temp_run_dir)}")
         except OSError as e:
             print(f"WARNING: gathering stills and loose temp files into the run metadata folder failed after {gathered} file(s): {_error_text(e)}")
             return False
@@ -577,6 +593,42 @@ class RunMetadata:
                     print(f"WARNING: could not add {fields['path']} to {self.short(manifest_path)} at cleanup: {e.strerror or e}")
         print(f"Manifest rows added at cleanup: {added}" + (f" ({failed} could not be added)" if failed else ""))
 
+    def _write_run_summary(self) -> None:
+        """Write SUMMARY_FILENAME beside the manifests: one line per camera of the config,
+        with the earliest and latest clip_start in its manifest, whatever the order of the
+        rows, and the number of rows. A camera whose manifest has no rows, or that has no
+        manifest because it closed no clip, gets empty times and a count of 0. One whose
+        manifest cannot be read is left out with a WARNING. A failure to write is a WARNING
+        only."""
+        folder = temp_manifests_dir(self.config.temp_path)
+        summary: list[dict[str, str | int]] = []
+        for camera in sorted(self.config.cameras, key=lambda c: (c.subjID, c.view)):
+            manifest = folder / manifest_filename(camera_name(self.config.subject_prefix, camera.subjID, camera.view))
+            try:
+                starts = _clip_starts(manifest) if manifest.exists() else []
+            except (OSError, KeyError, ValueError, csv.Error) as e:
+                print(f"WARNING: {self.short(manifest)} left out of the run summary: {_error_text(e) if isinstance(e, OSError) else e}")
+                continue
+            start, end = (min(starts), max(starts)) if starts else ("", "")
+            summary.append({"subjID": camera.subjID, "view": camera.view, "start": start, "end": end, "file_count": len(starts)})
+        path = folder / SUMMARY_FILENAME
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=SUMMARY_FIELDS)
+                writer.writeheader()
+                writer.writerows(summary)
+        except OSError as e:
+            print(f"WARNING: could not write the run summary {self.short(path)}: {_error_text(e)}")
+            return
+        print(f"Run summary written to {self.short(path)}")
+
+
+def _clip_starts(manifest: Path) -> list[str]:
+    """The clip_start of every row of a manifest, in order, to the second."""
+    with open(manifest, newline="") as f:
+        return [datetime.fromisoformat(row["clip_start"] or "").strftime(SUMMARY_TIME_FORMAT) for row in csv.DictReader(f)]
+
 
 def _error_text(e: OSError) -> str:
     """The message of an OS error without paths or error numbers. shutil.Error, raised by
@@ -616,7 +668,8 @@ def _move_tree(src: Path, dst: Path) -> bool:
 def _free_name(folder: Path, name: str) -> Path:
     """folder/name if nothing is there yet, else the name with _from_temp (then _from_temp3,
     _from_temp4, ...) before the extension, so that nothing already in the folder is written
-    over by a stray file or folder gathered from temp."""
+    over by a stray file or folder gathered from temp. The number counts the occupants of
+    the name: the original is 1, the unnumbered _from_temp is 2, so 2 is never written."""
     target = folder / name
     stem, ext = os.path.splitext(name)
     n = 1

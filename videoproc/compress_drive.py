@@ -5,6 +5,7 @@ import concurrent.futures
 import csv
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from cv2.typing import MatLike
 
 from classify import (
     ACTION_COPY,
+    LOG_FIELDS,
     STATUS_COMPRESSED,
     STATUS_COPIED,
     STATUS_ERROR,
@@ -45,6 +47,7 @@ from manifest import (
     summarize_by_subject_and_view,
     write_summary,
 )
+from progress import Progress, RepeatedLines, run_timing
 from util import build_output_path, code_version, file_lock, get_codec_nframes, shorten
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the repo root, where ratrixcam_naming lives
@@ -61,8 +64,19 @@ CONNECTIVITY_TOTAL_TIMEOUT_HOURS = 10
 
 VIDEO_CODEC = "libx264"
 PIX_FMT = "yuv420p"
-CRF_NO_MOTION = 40  # aggressive compression setting for videos with no motion, if motion detection used
+# aggressive compression for videos with no motion, if motion detection is
+# used: 40 makes them a few percent of a CRF 25 file; inherited from the lab's
+# first videoproc, the exact value not derived
+CRF_NO_MOTION = 40
 GOP_NO_MOTION = 1800  # group of pictures: keyframe interval for aggressive compression of no-motion videos
+
+# an encode is written under the clip's name plus this suffix, and renamed once
+# it has passed its checks; the name does not end as a video's does, so nothing
+# that looks for clips takes it for one
+PARTIAL_SUFFIX = ".part"
+# ffmpeg cannot tell the container from a name ending in PARTIAL_SUFFIX: it is
+# named from the clip's own extension, mp4 for one not listed here
+CONTAINER_BY_EXTENSION = {".mp4": "mp4", ".mov": "mov", ".avi": "avi", ".mkv": "matroska"}
 
 # motion review: material kept so a no-motion classification can be checked before the raw
 # clip is deleted (see --motion_review)
@@ -139,6 +153,8 @@ def append_motion_timeseries(path: Path, clip_filename: str, motion_by_frame: de
     found_motion/motion_perc summary in the per-file log. detect_motion.py scores every
     SAMPLE_EVERY-th frame after the first N_FRAMES_TO_SKIP, so value i is the score of 0-based
     frame N_FRAMES_TO_SKIP + SAMPLE_EVERY*(i+1) - 1, the numbering peak_frame_number uses.
+    A sampled filler frame (see read_filler_frames) is not scored: its value is written as
+    nan, so every value keeps its position.
     Read back with `[float(x) for x in row['motion_values'].split()]`."""
     is_new = not path.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -253,13 +269,23 @@ def wait_for_connectivity(input_root: Path, output_root: Path) -> bool:
     return False
 
 
-def copy_file(in_file: Path, out_file: Path, max_retries: int = 5) -> None:
+def failure_reason(error: BaseException) -> str:
+    """An error's message without the file names, which an OSError's text ends
+    with: what the failures of many files have in common."""
+    if isinstance(error, OSError) and error.strerror:
+        return f"[Errno {error.errno}] {error.strerror}"
+    return str(error)
+
+
+def copy_file(in_file: Path, out_file: Path, max_retries: int = 5, repeats: RepeatedLines | None = None) -> None:
     """
     Copy a file, retrying up to max_retries times if it fails.
-    Raises an exception if all attempts fail.
+    Raises an exception if all attempts fail, its cause the last attempt's error.
+    With `repeats`, the warnings of failed attempts are limited per reason.
     """
     retry_pause: float = 0.1  # seconds between attempts
     out_file.parent.mkdir(parents=True, exist_ok=True)
+    last_error: Exception | None = None
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -267,14 +293,19 @@ def copy_file(in_file: Path, out_file: Path, max_retries: int = 5) -> None:
             if out_file.exists() and out_file.is_file():
                 return
         except Exception as e:
-            print(
+            last_error = e
+            warning = (
                 f"WARNING: Failed to copy {in_file} to {out_file} (attempt {attempt}/{max_retries}), retrying in {retry_pause} seconds: {e}"
             )
+            if repeats is None:
+                print(warning)
+            else:
+                repeats.say(f"copy attempt failed: {failure_reason(e)}", warning, file=out_file)
             time.sleep(retry_pause)
-    raise RuntimeError(f"Failed to copy {in_file} to {out_file} after {max_retries} attempts")
+    raise RuntimeError(f"Failed to copy {in_file} to {out_file} after {max_retries} attempts") from last_error
 
 
-def copy_frame_times(input_path: Path, output_path: Path, logger: Logger) -> None:
+def copy_frame_times(input_path: Path, output_path: Path, logger: Logger, repeats: RepeatedLines | None = None) -> None:
     """Copy the clip's frame-time file, where there is one beside the source, to beside the
     output: it is the clip's companion wherever the clip goes. A copy that fails is a warning
     on the clip's log row and the terminal, not an error: the clip's own outcome stands, and
@@ -284,10 +315,16 @@ def copy_frame_times(input_path: Path, output_path: Path, logger: Logger) -> Non
     if not sidecar.is_file():
         return
     try:
-        copy_file(sidecar, output_path.with_name(sidecar.name))
+        copy_file(sidecar, output_path.with_name(sidecar.name), repeats=repeats)
     except Exception as e:
         logger.error = f"WARNING: frame-time file not copied ({e})"
-        print(f"    WARNING: frame-time file not copied beside it: {e}")
+        warning = f"    WARNING: frame-time file not copied beside it: {e}"
+        if repeats is None:
+            print(warning)
+        else:
+            cause = e.__cause__
+            why = "no copy after all attempts" if cause is None else failure_reason(cause)
+            repeats.say(f"frame-time file not copied beside it: {why}", warning)
         return
     print("    frame-time file copied beside it")
 
@@ -303,32 +340,134 @@ class MotionResult:
     n_frames_over_threshold: int
     peak_frame: MatLike | None
     peak_frame_number: int | None
+    motion_k: int  # the clip is judged on its motion_k-th highest scored frame
+    filler_frames_skipped: int = 0  # sampled frames left unscored as filler
+    brightness: detect_motion.Brightness | None = None  # of the scored frames
 
 
-def run_motion_detection(input_path: Path, motion_percentile: float, motion_threshold: float) -> MotionResult | None:
-    """Motion detection on one clip. None when the clip has too few frames to score."""
+class CompressionLogger(Logger):
+    """The compression log: the shared columns, then those of this tool alone."""
+
+    motion_k: int | None = None
+    filler_frames_skipped: int | None = None
+    # the fields of detect_motion.Brightness, as written to the log
+    y_mean: str | None = None
+    y_p05: str | None = None
+    y_p95: str | None = None
+    bottom_pile_up_share: str | None = None
+    top_pile_up_share: str | None = None
+
+    def __init__(self, log_path: Path, action_items_path: Path):
+        own_fields = ["motion_k", "filler_frames_skipped", *detect_motion.Brightness._fields]
+        super().__init__(log_path, action_items_path, [*LOG_FIELDS, *own_fields])
+
+
+FILLER_KINDS = ("duplicate", "blank")  # frame-time file kinds of the recorder's hole fillers
+
+
+def read_filler_frames(input_path: Path) -> set[int] | None:
+    """The 0-based numbers of the clip's filler frames, from the frame-time file beside
+    it. None where there is no such file, or (after a warning) where it cannot be read.
+    A last line without its line ending was cut off in writing and is ignored."""
+    sidecar = input_path.with_name(frame_times_filename(input_path.name))
+    if not sidecar.is_file():
+        return None
+    try:
+        with open(sidecar, newline="") as f:
+            lines = f.readlines()
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            del lines[-1]
+        reader = csv.DictReader(lines)
+        if not {"frame", "kind"} <= set(reader.fieldnames or []):
+            raise ValueError("no frame and kind columns")
+        filler: set[int] = set()
+        for row in reader:
+            kind = cast("str | None", row["kind"])  # None where the row is short
+            if kind is None:
+                raise ValueError(f"line {reader.line_num} is incomplete")
+            if kind in FILLER_KINDS:
+                filler.add(int(row["frame"]))
+    except (OSError, ValueError, csv.Error) as e:
+        print(f"    WARNING: frame-time file not read, filler frames are scored ({e})")
+        return None
+    return filler
+
+
+def run_motion_detection(
+    input_path: Path,
+    motion_percentile: float,
+    motion_threshold: float,
+    motion_min_frames: int = 1,
+    skip_frames: set[int] | None = None,
+    overlay_strip: float | None = detect_motion.OVERLAY_STRIP,
+    repeats: RepeatedLines | None = None,
+) -> MotionResult | None:
+    """Motion detection on one clip. None when the clip has too few frames to score.
+
+    The clip has motion when its k-th highest scored frame reaches the threshold,
+    that is, when at least k scored frames do. k is the number of frames the
+    percentile leaves at the top, or motion_min_frames where that is more; it is
+    at least 1 and at most the number of scored frames.
+
+    Sampled frames in skip_frames are not scored, and their number is printed
+    where it is not zero. They are nan in motion_by_frame; every statistic, and
+    the count of scored frames, is taken over the other values."""
     try:
         start = time.time()
-        motion_by_frame, peak_frame, peak_frame_number = detect_motion.motion_scores(
-            input_path, play_video=False, return_peak=True
-        )
-        motion_perc = float(np.percentile(motion_by_frame, motion_percentile))
-        over_threshold = motion_by_frame >= motion_threshold
+        n_skipped = 0
+        brightness: list[detect_motion.Brightness] = []  # filled with at most one
+        if skip_frames:
+            motion_by_frame, peak_frame, peak_frame_number, n_skipped = cast(
+                "tuple[detect_motion.Scores, MatLike | None, int | None, int]",
+                detect_motion.motion_scores(
+                    input_path,
+                    play_video=False,
+                    return_peak=True,
+                    skip_frames=skip_frames,
+                    return_skipped=True,
+                    brightness=brightness,
+                    overlay_strip=overlay_strip,
+                ),
+            )
+        else:
+            motion_by_frame, peak_frame, peak_frame_number = cast(
+                "tuple[detect_motion.Scores, MatLike | None, int | None]",
+                detect_motion.motion_scores(
+                    input_path, play_video=False, return_peak=True, brightness=brightness, overlay_strip=overlay_strip
+                ),
+            )
+        if n_skipped:
+            print(f"    {n_skipped} sampled filler frame(s) not scored")
+        scored = motion_by_frame[~np.isnan(motion_by_frame)]
+        motion_perc = float(np.percentile(scored, motion_percentile))
+        over_threshold = scored >= motion_threshold
         print("     ", float(np.mean(over_threshold)), "of frames reached the motion threshold")
+        n_scored = len(scored)
+        k_percentile = round((100 - motion_percentile) / 100 * n_scored)
+        motion_k = min(n_scored, max(1, motion_min_frames, k_percentile))
+        kth_highest = float(np.sort(scored)[-motion_k])  # pyright: ignore[reportAny]  # numpy yields untyped scalars
         return MotionResult(
             motion_perc,
-            bool(motion_perc >= motion_threshold),  # a Python bool: the caller tests `is False`
+            kth_highest >= motion_threshold,  # a Python bool: the caller tests `is False`
             time.time() - start,
             float(np.mean(over_threshold)),
             motion_by_frame,
-            float(motion_by_frame.max()),  # pyright: ignore[reportAny]  # numpy reductions are untyped
+            float(scored.max()),  # pyright: ignore[reportAny]  # numpy reductions are untyped
             int(over_threshold.sum()),  # pyright: ignore[reportAny]  # numpy reductions are untyped
             peak_frame,
             peak_frame_number,
+            motion_k,
+            n_skipped,
+            brightness[0] if brightness else None,
         )
 
     except IndexError:
-        print(f"     WARNING: {input_path.resolve()} has not enough frames for motion detection")
+        reason = "has not enough frames for motion detection"
+        warning = f"     WARNING: {input_path.resolve()} {reason}"
+        if repeats is None:
+            print(warning)
+        else:
+            repeats.say(reason, warning)
         return None
 
 
@@ -339,9 +478,11 @@ def compress_video(
     crf: int,
     gop: int | None,
     compress_spd: str,
+    container: str | None = None,
 ):
     """Compress video using ffmpeg at the given CRF, with a keyframe interval only when gop is
-    given. Returns (success, error message, compression time)."""
+    given, and in the named container (by default the one output_path's extension implies).
+    Returns (success, error message, compression time)."""
     start = time.time()
 
     command = [
@@ -362,6 +503,8 @@ def compress_video(
     ]
     if gop is not None:
         command += ["-g", str(gop)]
+    if container is not None:
+        command += ["-f", container]
     command.append(str(output_path))
 
     # run ffmpeg compression
@@ -372,6 +515,15 @@ def compress_video(
     except subprocess.CalledProcessError as e:
         compression_time = time.time() - start
         return False, cast(bytes, e.stderr).decode("utf-8"), compression_time
+
+
+def remove_partial(partial_path: Path) -> None:
+    """Remove what an unfinished encode left, where there is anything. A file that cannot be
+    removed is a warning: it must not replace the outcome that is being reported."""
+    try:
+        partial_path.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"    WARNING: partial encode not removed: {partial_path} ({e})")
 
 
 def log_not_attempted(logger: Logger, remaining: list[ManifestRow], input_root: Path) -> None:
@@ -412,7 +564,7 @@ def print_summary(
             by_view = ", ".join(f"{view} {n}" for view, n in sorted(flagged_by_view.items())) if n_flagged else ""
             print(
                 f"    flagged for review (>= 1 sampled frame at the threshold): {n_flagged}"
-                + (f" ({by_view}) -> {MOTION_REVIEW_FILENAME}; time series kept for these" if n_flagged else "")
+                + (f" ({by_view}) -> {MOTION_REVIEW_FILENAME}" if n_flagged else "")
             )
     else:
         print("motion detection: off")
@@ -435,11 +587,16 @@ def main(
     motion_detection: bool,
     motion_review: bool,
     call_note: str | None = None,
+    motion_min_frames: int = 1,
+    overlay_strip: float | None = detect_motion.OVERLAY_STRIP,
 ) -> Path | None:
     """(optional motion detection) -> compression, for every clip the manifest(s) list.
     `call_note`, given by a caller such as the ratrixcam wrapper, is printed in place of the
     command line. Returns the run's metadata folder, or None if the run stopped before
-    processing."""
+    processing. An overlay_strip that is None or negative is off."""
+
+    if overlay_strip is not None and overlay_strip < 0:
+        overlay_strip = None
 
     # confirm both roots are reachable before creating the run's metadata folder or
     # writing anything else under `output`
@@ -478,6 +635,8 @@ def main(
         "motion_detection": motion_detection,
         "motion_percentile": motion_percentile,
         "motion_threshold": motion_threshold,
+        "motion_min_frames": motion_min_frames,
+        "overlay_strip": overlay_strip,
         "motion_review": motion_review,
         "n_threads": n_threads,
         "compress_spd": compress_spd,
@@ -486,6 +645,7 @@ def main(
         "overwrite_compressed": overwrite_compressed,
     })
 
+    progress: Progress | None = None
     try:
         # make sure ffmpeg exists as a shell command
         ffmpeg_cmd = shutil.which("ffmpeg")
@@ -512,24 +672,36 @@ def main(
 
         if motion_detection:
             print("motion detection ON: clips with no detected motion will be aggressively compressed")
-            print(f"    threshold {motion_threshold} at the {motion_percentile}th percentile")
+            print(
+                f"    threshold {motion_threshold} at the {motion_percentile}th percentile, "
+                + f"at least {motion_min_frames} scored frame(s); "
+                + (
+                    "overlay strip off"
+                    if overlay_strip is None
+                    else f"overlay strip from {overlay_strip} of the height not counted"
+                )
+            )
             if motion_review:
                 print(
                     f"motion review ON: peak still for every no-motion clip in {NO_MOTION_STILLS_DIRNAME}/; "
-                    + "time series kept for motion clips and for no-motion clips with any sampled frame at the threshold"
+                    + "time series kept for every scored clip"
                 )
             else:
-                print("motion review OFF: no stills; time series kept for every clip")
+                print("motion review OFF: no stills; time series kept for every scored clip")
+            print("brightness statistics of every scored clip are logged in compression_log.csv")
         else:
             print("motion detection OFF: all clips will be compressed at their manifest crf regardless of motion")
 
         log_path = run_metadata_dir / "compression_log.csv"
         motion_timeseries_path = run_metadata_dir / "motion_timeseries.csv"
 
-        logger = Logger(log_path, run_metadata_dir / "action_items.csv")
+        logger = CompressionLogger(log_path, run_metadata_dir / "action_items.csv")
 
         n_no_motion = 0
         flagged_by_view: Counter[str] = Counter()
+        repeats = RepeatedLines(log_path.name)
+        progress = Progress(len(rows), "compress", log=log_file)
+        progress.start()
         for i, row in enumerate(rows):
             if not wait_for_connectivity(input, output):
                 print(
@@ -580,16 +752,23 @@ def main(
                 # (5) if classify_file returned a decision to copy the file, do so
                 #     (e.g.,an already-compressed source is copied as-is unless --recompress)
                 if decision.action == ACTION_COPY:
-                    copy_file(input_path, output_path)
+                    copy_file(input_path, output_path, repeats=repeats)
+                    # the deletion age gate reads this time: the copy's, not the source's
+                    os.utime(output_path)
                     logger.status = STATUS_COPIED
                     print("    source already compressed; copied without re-encoding")
-                    copy_frame_times(input_path, output_path, logger)
+                    copy_frame_times(input_path, output_path, logger, repeats)
                     continue
 
                 # (6) motion detection -- only when requested
                 found_motion = None
                 if motion_detection:
-                    motion = run_motion_detection(input_path, motion_percentile, motion_threshold)
+                    motion = run_motion_detection(
+                        input_path, motion_percentile, motion_threshold, motion_min_frames,
+                        skip_frames=read_filler_frames(input_path),
+                        overlay_strip=overlay_strip,
+                        repeats=repeats,
+                    )
                     # too few frames to score: treated as motion, i.e. the conservative encoding
                     found_motion = True if motion is None else motion.found_motion
                     if motion is not None:
@@ -599,7 +778,11 @@ def main(
                         logger.fract_frames_exceeding = motion.fract_frames_exceeding
                         logger.motion_max = motion.motion_max
                         logger.n_frames_over_threshold = motion.n_frames_over_threshold
-                        flagged = False
+                        logger.motion_k = motion.motion_k
+                        logger.filler_frames_skipped = motion.filler_frames_skipped
+                        if motion.brightness is not None:
+                            for name, value in motion.brightness._asdict().items():  # pyright: ignore[reportAny]  # _asdict is untyped
+                                setattr(logger, name, f"{value:.4g}")
                         if motion_review and not motion.found_motion:
                             n_no_motion += 1
                             assert motion.peak_frame is not None and motion.peak_frame_number is not None  # return_peak=True
@@ -630,8 +813,7 @@ def main(
                                         "still_path": still,
                                     },
                                 )
-                        if motion.found_motion or flagged or not motion_review:
-                            append_motion_timeseries(motion_timeseries_path, input_path.name, motion.motion_by_frame)
+                        append_motion_timeseries(motion_timeseries_path, input_path.name, motion.motion_by_frame)
                 # (7) choose the encoding: if motion detection is in use, a motionless clip gets the
                 # fixed aggressive setting; otherwise, or when motion was detected, the CRF comes
                 # from the manifest (DEFAULT_CRF if the row has none)
@@ -642,33 +824,46 @@ def main(
                     crf, gop = (row.crf if row.crf is not None else DEFAULT_CRF), None
                 logger.crf = crf
 
-                # (8) video compression
-                success, err_msg, compression_time = compress_video(
-                    input_path, output_path, n_threads, crf, gop, compress_spd
-                )
-                logger.compression_time = compression_time
-                logger.compression_success = success
-
-                if err_msg:
-                    logger.error = err_msg
-
-                # (9) check output exists, has non-zero size, and frame count matches
-                _, output_n_frames = get_codec_nframes(output_path)
-                if (
-                    (not output_path.exists())
-                    or (output_path.stat().st_size == 0)
-                    or (input_n_frames != output_n_frames)
-                ):
-                    raise SkipFile(
-                        STATUS_OUTPUT_INVALID,
-                        "compressed output missing, empty, or frame count differs from source",
-                        action_item=True,
+                # (8) video compression, under a temporary name beside the destination
+                partial_path = output_path.with_name(output_path.name + PARTIAL_SUFFIX)
+                try:
+                    success, err_msg, compression_time = compress_video(
+                        input_path,
+                        partial_path,
+                        n_threads,
+                        crf,
+                        gop,
+                        compress_spd,
+                        container=CONTAINER_BY_EXTENSION.get(output_path.suffix.lower(), "mp4"),
                     )
+                    logger.compression_time = compression_time
+                    logger.compression_success = success
+
+                    if err_msg:
+                        logger.error = err_msg
+
+                    # (9) check ffmpeg succeeded and the output exists, has non-zero size,
+                    # and matches in frame count; only then does it take the clip's name
+                    _, output_n_frames = get_codec_nframes(partial_path)
+                    if (
+                        (not success)
+                        or (not partial_path.exists())
+                        or (partial_path.stat().st_size == 0)
+                        or (input_n_frames != output_n_frames)
+                    ):
+                        raise SkipFile(
+                            STATUS_OUTPUT_INVALID,
+                            "compressed output missing, empty, or frame count differs from source",
+                            action_item=True,
+                        )
+                    _ = partial_path.replace(output_path)
+                finally:
+                    remove_partial(partial_path)
 
                 logger.compression_ratio = input_path.stat().st_size / output_path.stat().st_size
                 logger.valid_output = True
                 logger.status = STATUS_COMPRESSED
-                copy_frame_times(input_path, output_path, logger)
+                copy_frame_times(input_path, output_path, logger, repeats)
 
             except SkipFile as s:
                 logger.status = s.status
@@ -688,7 +883,11 @@ def main(
                     logger.append()
                 except Exception as e:
                     print(f"CRITICAL: Failed to write log row for {short(input_path)}: {e}")
+                progress.step()
 
+        progress.close()
+        for line in repeats.summary():
+            print(f"    {line}")
         print_summary(
             logger,
             len(rows),
@@ -697,6 +896,7 @@ def main(
             n_no_motion,
             flagged_by_view,
         )
+        print(run_timing(progress.done, progress.elapsed()))
         if not indexed:
             _ = append_index_row(index_path, run_id, summary, motion_detection, motion_threshold)
         return run_metadata_dir
@@ -704,11 +904,22 @@ def main(
     finally:
         # flush and restore stdout/stderr and close the log file, even on an early return
         # or an uncaught exception, so terminal.log ends up complete
+        if progress is not None:
+            progress.close()
         _ = sys.stdout.flush()
         _ = sys.stderr.flush()
         sys.stdout = sys.__stdout__
         sys.stderr = sys.__stderr__
         log_file.close()
+
+
+def overlay_strip_value(text: str) -> float:
+    """The --overlay_strip option's value: a share of the frame height, or -1 for
+    off, which may also be written none."""
+    value = -1.0 if text.lower() == "none" else float(text)
+    if value != -1 and not 0 <= value <= 1:
+        raise argparse.ArgumentTypeError(f"{text}: give a value from 0 to 1, or -1 or none for off")
+    return value
 
 
 def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
@@ -726,7 +937,15 @@ def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
         "--motion_percentile",
         default=99.9,
         type=float,
-        help="with --motion_detection: percentile of the per-frame motion values used as the clip's motion score",
+        help="with --motion_detection: sets k, the rank of the per-frame motion value used as the clip's "
+        + "motion score (its k-th highest): the share of scored frames above this percentile, rounded, at least 1",
+    )
+    _ = parser.add_argument(
+        "--motion_min_frames",
+        default=1,
+        type=int,
+        help="with --motion_detection: the smallest k, i.e. the number of scored frames that must reach "
+        + "--motion_threshold for a clip to count as having motion",
     )
     _ = parser.add_argument(
         "--motion_threshold",
@@ -738,13 +957,20 @@ def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
         + "e.g. from the motion_timeseries.csv of a run at the default",
     )
     _ = parser.add_argument(
+        "--overlay_strip",
+        default=detect_motion.OVERLAY_STRIP,
+        type=overlay_strip_value,
+        help="with --motion_detection: motion is not counted from this share of the frame height, measured from "
+        + "the top, to the bottom, where the recorder's text is; -1 or none counts the whole frame",
+    )
+    _ = parser.add_argument(
         "--motion_review",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="with --motion_detection: save the highest-scoring frame of every no-motion clip as a still "
-        + "in the run's no_motion_stills/ folder, and keep the motion time series only for motion clips and "
-        + "for no-motion clips in which at least one sampled frame reaches --motion_threshold (listed in "
-        + "motion_review.csv). --no-motion_review: no stills, time series for every clip",
+        + "in the run's no_motion_stills/ folder, and list the no-motion clips in which at least one sampled "
+        + "frame reaches --motion_threshold in motion_review.csv. --no-motion_review: no stills and no "
+        + "motion_review.csv. The motion time series is kept for every scored clip either way",
     )
     _ = parser.add_argument(
         "--n_threads",

@@ -74,7 +74,8 @@ def run_without_handlers(config: Config, stop_event: Event, abort_event: Event, 
 
 
 def time_left_text(seconds: float) -> str:
-    """'~N min' under two hours, '~N.N h' otherwise."""
+    """'~N min' under two hours, '~N.N h' otherwise. The two-hour switch is arbitrary; any
+    similar value would do."""
     if seconds < 7200:
         return f"~{seconds / 60:.0f} min"
     return f"~{seconds / 3600:.1f} h"
@@ -351,6 +352,11 @@ def create_recording_window(state: State, bgcolor: str, config: Config, viewer_a
         font=button_font,
         command=stop_recording,
     ).pack(padx=32, pady=(0, 20))
+
+    # on top, so that a full-screen viewer does not hide the Stop button
+    _ = window.attributes("-topmost", True)  # pyright: ignore[reportUnknownMemberType]  # untyped in the stubs
+    if sys.platform == "darwin":
+        window.lift()  # pyright: ignore[reportUnknownMemberType]  # untyped in the stubs
 
     return window
 

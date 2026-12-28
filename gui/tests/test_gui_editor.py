@@ -152,6 +152,65 @@ def test_a_saved_file_holds_every_run_level_key_even_an_empty_prefix(server: Ser
     assert code == 400 and "default_crf" in problems(reply)  # the recorder refuses it, so the editor does not write it
 
 
+def test_overwriting_a_config_keeps_a_dated_copy_of_the_previous_one(server: Server, tmp_path: Path):
+    base, _ = server
+    target = tmp_path / "camera_config.json"
+    old = '{"old": "contents"}\n'
+    _ = target.write_text(old)
+    code, reply = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+    assert code == 200, reply
+    copy = Path(str(reply["previous"]))
+    assert copy.parent == tmp_path
+    head, date, clock = copy.name.removesuffix(".json").split("_")[-3:]
+    assert copy.name.startswith("camera_config.previous_") and copy.suffix == ".json"
+    assert head == "config.previous" and len(date) == 8 and len(clock) == 6 and (date + clock).isdigit()
+    assert copy.read_text() == old
+    assert decode(target.read_bytes()) == good_config(tmp_path)
+    # a second overwrite, even within the same second, leaves the first copy alone
+    second = target.read_text()
+    code, again = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+    assert code == 200, again
+    assert again["previous"] != reply["previous"]
+    assert copy.read_text() == old
+    assert Path(str(again["previous"])).read_text() == second
+
+
+def test_saving_to_a_new_path_makes_no_copy(server: Server, tmp_path: Path):
+    base, _ = server
+    target = tmp_path / "new.json"
+    code, reply = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+    assert code == 200
+    assert reply == {"ok": True, "path": str(target)}
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_a_copy_that_cannot_be_made_is_reported_and_the_config_is_still_saved(server: Server, tmp_path: Path):
+    base, _ = server
+    # the file and its temporary name fit in 255 bytes, the dated copy's name does not
+    target = tmp_path / ("c" * 240 + ".json")
+    _ = target.write_text("{}")
+    code, reply = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+    assert code == 200, reply
+    assert "could not keep a copy of the previous file" in str(reply["previous_error"])
+    assert "previous" not in reply
+    assert decode(target.read_bytes()) == good_config(tmp_path)
+
+
+def test_saving_over_the_options_file_is_refused(server: Server, tmp_path: Path):
+    base, options_file = server
+    _ = call(base, "GET", "/api/options")  # makes sure the file is there
+    before = options_file.read_bytes()
+    link = tmp_path / "link.json"
+    link.symlink_to(options_file)
+    for target in (options_file, link):
+        code, reply = call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))
+        assert code == 400
+        assert "options file" in problems(reply)
+    assert options_file.read_bytes() == before
+    assert link.is_symlink()
+    assert not list(options_file.parent.glob("*.previous_*"))
+
+
 def test_name_not_ending_in_json_is_refused(server: Server, tmp_path: Path):
     base, _ = server
     target = tmp_path / "camera_config.txt"
@@ -320,6 +379,79 @@ def test_an_older_options_file_gains_the_fresh_form_s_values_so_the_form_opens_c
     assert json.loads(options_file.read_text())["options"]["view"][-1] == "cam8"  # written back with the file
     code, _ = call(base, "PUT", "/api/options?reset=1", {})  # leave the shared server as it was
     assert code == 200
+
+
+# ---------- the last config ----------
+
+def recorded(options_file: Path) -> object:
+    return decode(options_file.read_bytes()).get("last_config")
+
+
+def test_a_successful_save_or_load_records_the_path(server: Server, tmp_path: Path):
+    base, options_file = server
+    saved = tmp_path / "saved.json"
+    assert call(base, "PUT", f"/api/config?path={saved}", good_config(tmp_path))[0] == 200
+    assert recorded(options_file) == str(saved)
+    loaded = tmp_path / "loaded.json"
+    _ = loaded.write_text(json.dumps(good_config(tmp_path)))
+    assert call(base, "GET", f"/api/config?path={loaded}")[0] == 200
+    assert recorded(options_file) == str(loaded)
+
+
+def test_the_last_config_route_gives_the_path_only_while_the_file_exists(server: Server, tmp_path: Path):
+    base, _ = server
+    _ = call(base, "DELETE", "/api/last-config")
+    assert call(base, "GET", "/api/last-config") == (200, {"path": ""})
+    target = tmp_path / "last.json"
+    assert call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))[0] == 200
+    assert call(base, "GET", "/api/last-config") == (200, {"path": str(target)})
+    target.unlink()
+    assert call(base, "GET", "/api/last-config") == (200, {"path": ""})
+
+
+def test_clearing_removes_the_key_and_leaves_the_rest(server: Server, tmp_path: Path):
+    base, options_file = server
+    assert call(base, "PUT", f"/api/config?path={tmp_path / 'c.json'}", good_config(tmp_path))[0] == 200
+    before = decode(options_file.read_bytes())
+    assert call(base, "DELETE", "/api/last-config") == (200, {"ok": True})
+    del before["last_config"]
+    assert decode(options_file.read_bytes()) == before
+    assert call(base, "DELETE", "/api/last-config") == (200, {"ok": True})  # nothing to remove
+    assert decode(options_file.read_bytes()) == before
+
+
+def test_a_failed_save_or_load_or_a_probe_keeps_the_recorded_path(server: Server, tmp_path: Path):
+    base, options_file = server
+    good = tmp_path / "good.json"
+    assert call(base, "PUT", f"/api/config?path={good}", good_config(tmp_path))[0] == 200
+    assert call(base, "PUT", f"/api/config?path={tmp_path / 'bad.json'}", [1, 2])[0] == 400
+    broken = tmp_path / "broken.json"
+    _ = broken.write_text("{not json")
+    assert "error" in call(base, "GET", f"/api/config?path={broken}")[1]
+    listed = tmp_path / "list.json"
+    _ = listed.write_text("[1, 2]")
+    _ = call(base, "GET", f"/api/config?path={listed}")
+    _ = call(base, "GET", f"/api/config?path={tmp_path / 'none.json'}")
+    other = tmp_path / "other.json"
+    _ = other.write_text(json.dumps(good_config(tmp_path)))
+    assert call(base, "GET", f"/api/config?path={other}&probe=1")[1]["exists"] is True
+    assert recorded(options_file) == str(good)
+
+
+def test_saving_or_resetting_the_legal_values_keeps_the_recorded_path(server: Server, tmp_path: Path):
+    base, options_file = server
+    _, stale = call(base, "GET", "/api/options")  # what an open page holds
+    stale["last_config"] = str(tmp_path / "stale.json")
+    target = tmp_path / "kept.json"
+    assert call(base, "PUT", f"/api/config?path={target}", good_config(tmp_path))[0] == 200
+    assert call(base, "PUT", "/api/options", stale)[0] == 200
+    assert recorded(options_file) == str(target)
+    assert call(base, "PUT", "/api/options?reset=1", {})[0] == 200
+    assert recorded(options_file) == str(target)
+    _ = call(base, "DELETE", "/api/last-config")
+    assert call(base, "PUT", "/api/options", stale)[0] == 200  # nor does it bring a cleared one back
+    assert recorded(options_file) is None
+    assert call(base, "PUT", "/api/options?reset=1", {})[0] == 200  # leave the shared server as it was
 
 
 def test_malformed_options_are_refused(server: Server):

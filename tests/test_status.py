@@ -275,10 +275,11 @@ def test_not_accepting_when_free_space_is_under_the_transfer_rule(tmp_path: Path
     w = writer(tmp_path)
     cam = Path(w.config.temp_path) / "Test_cam"
     cam.mkdir()
-    _ = (cam / "a.mp4").write_bytes(b"x" * 2_000_000)  # the largest clip sets the size a transfer needs ten times over
-    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(10**12, 10**12 - 19_000_000, 19_000_000))
+    with open(cam / "a.mp4", "wb") as f:  # the largest clip sets the size a transfer needs ten times over
+        _ = f.truncate(200_000_000)  # sparse: the size is reported, no data is written
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(10**12, 10**12 - 1_900_000_000, 1_900_000_000))
     assert snap(w, True)["save_drive"]["accepting_clips"] is False
-    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(10**12, 10**12 - 20_000_000, 20_000_000))
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(10**12, 10**12 - 2_000_000_000, 2_000_000_000))
     assert snap(w, True)["save_drive"]["accepting_clips"] is True
 
 
@@ -301,6 +302,60 @@ def test_clips_waiting_excludes_the_open_clip_of_each_running_camera(tmp_path: P
     _ = (Path(w.config.temp_path) / "ratrixcam_run_metadata" / "not_a_clip.mp4").write_bytes(b"x")  # the metadata folder is not a camera folder
     assert snap(w, True)["temp_drive"]["clips_waiting"] == 2
     assert snap(w, False)["temp_drive"]["clips_waiting"] == 3
+
+
+def two_cameras(tmp_path: Path) -> StatusWriter:
+    second = CameraConfig(subjID="002", view="cam2", position="B")
+    w = writer(tmp_path)
+    return StatusWriter(w.config.model_copy(update={"cameras": [*w.config.cameras, second]}), w.run_id, STARTED)
+
+
+def temp_clip(w: StatusWriter, name: str, age: float = 0) -> None:
+    """A one-byte clip in a camera folder of temp, last modified `age` seconds ago."""
+    cam = Path(w.config.temp_path) / "Test_cam"
+    cam.mkdir(exist_ok=True)
+    clip = cam / name
+    _ = clip.write_bytes(b"x")
+    modified = clip.stat().st_mtime - age
+    os.utime(clip, (modified, modified))
+
+
+def test_an_offline_camera_does_not_hide_a_waiting_clip(tmp_path: Path):
+    w = two_cameras(tmp_path)
+    temp_clip(w, "open.mp4")  # the one camera still running
+    temp_clip(w, "waiting_a.mp4", age=60)
+    temp_clip(w, "waiting_b.mp4", age=ratrixcam_status.OPEN_CLIP_WINDOW_S + 1)
+    assert snap(w, True)["temp_drive"]["clips_waiting"] == 2
+    assert snap(w, False)["temp_drive"]["clips_waiting"] == 3
+
+
+def test_clips_waiting_is_never_negative(tmp_path: Path):
+    w = two_cameras(tmp_path)
+    assert snap(w, True)["temp_drive"]["clips_waiting"] == 0  # no clip at all
+    temp_clip(w, "open.mp4")  # fewer clips than cameras
+    assert snap(w, True)["temp_drive"]["clips_waiting"] == 0
+
+
+def test_a_small_clip_in_temp_does_not_lower_the_size_a_transfer_needs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    w = two_cameras(tmp_path)  # unmeasured: one clip is one camera's assumed rate over 60 s
+    temp_clip(w, "open.mp4")
+    clip = write_rate(1) * 60
+    save_free(monkeypatch, int(clip * 9))
+    assert snap(w, True)["save_drive"]["accepting_clips"] is False
+    save_free(monkeypatch, int(clip * 11))
+    assert snap(w, True)["save_drive"]["accepting_clips"] is True
+
+
+def test_once_measured_the_size_a_transfer_needs_is_one_camera_s_clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    w = two_cameras(tmp_path)
+    list_clip(w, 1, 6 * MB)
+    list_clip(w, 1, 6 * MB, camera="subj002_cam2")
+    temp_clip(w, "open.mp4")
+    run_time(w, 80)
+    save_free(monkeypatch, 59 * MB)
+    assert snap(w, True)["save_drive"]["accepting_clips"] is False
+    save_free(monkeypatch, 61 * MB)
+    assert snap(w, True)["save_drive"]["accepting_clips"] is True
 
 
 def test_writes_are_limited_to_one_per_preview_interval_unless_forced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

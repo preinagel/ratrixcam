@@ -26,7 +26,7 @@ import ratrixcam_run_metadata  # noqa: E402
 from ratrixcam_naming import STATUS_FILENAME  # noqa: E402
 import ratrixcam_server  # noqa: E402
 from ratrixcam_run_metadata import STOP_SPACE_FACTOR, RunMetadata, save_drive_problem  # noqa: E402
-from ratrixcam_utils import BLANK_IMAGE, Config, not_writable, place_offline_stills, stills_dir, temp_is_clear  # noqa: E402
+from ratrixcam_utils import BLANK_IMAGE, CameraConfig, Config, not_writable, place_offline_stills, stills_dir, temp_is_clear  # noqa: E402
 
 
 class Usage(NamedTuple):
@@ -229,6 +229,92 @@ def test_collect_at_shutdown_adds_rows_the_cameras_could_not_write(tmp_path, cap
     assert len(rows2) == 1 and rows2[0]["view"] == "cam2" and rows2[0]["crf"] == "30"
     assert "Manifest rows added at cleanup: 3" in capsys.readouterr().out
     assert not temp.exists()
+
+
+SUMMARY = "summary_by_subj_and_view.csv"
+
+
+def start_run_with_two_cameras(tmp_path: Path) -> RunMetadata:
+    """A started run of two cameras: cam1's manifest lists three clips, cam2 has none yet."""
+    config, config_path = make_config(tmp_path)
+    config.cameras.append(CameraConfig(subjID="002", view="cam2", position="B"))
+    run = RunMetadata(config, config_path)
+    run.record_start()
+    _ = run.log_path.write_text("fake terminal log\n")
+    manifest = str(temp_manifests_dir(config.temp_path) / "subj001_cam1_manifest.csv")
+    for minute in ("05", "06", "04"):  # a row added late is out of time order
+        write_row(manifest, f"Test_subj001_cam1_20260102/{minute}.mp4", "001", "cam1", f"2026-01-02 03:{minute}:05.678", 25)
+    return run
+
+
+def test_the_shutdown_writes_one_summary_row_per_camera(tmp_path, capsys):
+    run = start_run_with_two_cameras(tmp_path)
+    manifest2 = str(temp_manifests_dir(run.config.temp_path) / "subj002_cam2_manifest.csv")
+    write_row(manifest2, "Test_subj002_cam2_20260102/a.mp4", "002", "cam2", "2026-01-02 23:59:59.999", 25)
+    write_row(manifest2, "Test_subj002_cam2_20260103/b.mp4", "002", "cam2", "2026-01-03 00:00:59.000", 25)
+
+    run.collect_at_shutdown()
+
+    assert (manifests_dir(run.config.save_path, run.run_id) / SUMMARY).read_text().splitlines() == [
+        "subjID,view,start,end,file_count",
+        "001,cam1,2026-01-02 03:04:05,2026-01-02 03:06:05,3",
+        "002,cam2,2026-01-02 23:59:59,2026-01-03 00:00:59,2",
+    ]
+    out = capsys.readouterr().out
+    assert out.count(f"Run summary written to <temp>/ratrixcam_run_metadata/manifests/{SUMMARY}\n") == 1
+    assert "WARNING" not in out
+
+
+@pytest.mark.parametrize("header_only", [True, False])
+def test_a_camera_without_manifest_rows_gets_a_zero_summary_row(tmp_path, header_only):
+    """The manifest holds only its header, or was never created because no clip was closed."""
+    run = start_run_with_two_cameras(tmp_path)
+    if header_only:
+        _ = (temp_manifests_dir(run.config.temp_path) / "subj002_cam2_manifest.csv").write_text("path,subjID,view,clip_start,row_written,crf\n")
+
+    run.collect_at_shutdown()
+
+    assert (manifests_dir(run.config.save_path, run.run_id) / SUMMARY).read_text().splitlines() == [
+        "subjID,view,start,end,file_count",
+        "001,cam1,2026-01-02 03:04:05,2026-01-02 03:06:05,3",
+        "002,cam2,,,0",
+    ]
+
+
+def test_a_manifest_that_cannot_be_read_is_left_out_of_the_summary(tmp_path, capsys):
+    run = start_run_with_two_cameras(tmp_path)
+    _ = (temp_manifests_dir(run.config.temp_path) / "subj002_cam2_manifest.csv").write_text("path,clip_start\na.mp4,not a time\n")
+
+    run.collect_at_shutdown()
+
+    assert (manifests_dir(run.config.save_path, run.run_id) / SUMMARY).read_text().splitlines() == [
+        "subjID,view,start,end,file_count",
+        "001,cam1,2026-01-02 03:04:05,2026-01-02 03:06:05,3",
+    ]
+    assert "WARNING: <temp>/ratrixcam_run_metadata/manifests/subj002_cam2_manifest.csv left out of the run summary: " in capsys.readouterr().out
+    assert not Path(run.config.temp_path).exists()
+
+
+def test_a_summary_that_cannot_be_written_does_not_stop_the_collection(tmp_path, monkeypatch, capsys):
+    run = start_run_with_two_cameras(tmp_path)
+    real_open = open
+
+    def refuse_the_summary(file, *args, **kwargs):
+        if str(file).endswith(SUMMARY):
+            raise OSError(28, "No space left on device")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", refuse_the_summary)
+
+    run.collect_at_shutdown()
+
+    out = capsys.readouterr().out
+    assert f"WARNING: could not write the run summary <temp>/ratrixcam_run_metadata/manifests/{SUMMARY}: No space left on device\n" in out
+    assert "Run summary written" not in out
+    folder = manifests_dir(run.config.save_path, run.run_id)
+    assert [p.name for p in folder.iterdir()] == ["subj001_cam1_manifest.csv"]
+    assert (run.run_dir / run.log_path.name).read_text() == "fake terminal log\n"
+    assert not Path(run.config.temp_path).exists()
 
 
 def test_start_terminal_log_fails_after_retries_when_the_log_cannot_be_created(tmp_path, monkeypatch, capsys):
@@ -588,6 +674,25 @@ def test_a_clip_whose_re_request_fails_travels_with_its_folder(tmp_path, capsys)
     assert f"Re-requesting the transfer of {CLIP}\nWARNING: {CLIP} left in temp after 1 try: destination unavailable: " in out
     assert "Clips found in temp: 1; 0 transferred\n1 clip(s) not transferred stay in the run metadata folder\n" in out
     assert "WARNING: folder Test_subj001_cam1 with 1 file(s) moved into the run metadata folder" in out
+
+
+@pytest.mark.usefixtures("no_transfer_waiting")
+def test_each_frame_time_file_left_behind_is_named_with_where_it_was_put(tmp_path, capsys):
+    run, temp, clip = start_run_with_a_stranded_clip(tmp_path, with_sidecar=True)
+    second = "subj001_cam1_20260102_03-05-05"
+    _ = (clip.parent / f"{second}_frames.csv").write_text(SIDECAR_TEXT)  # its clip transferred during the run
+    write_row(str(temp_manifests_dir(run.config.temp_path) / "subj001_cam1_manifest.csv"), f"{DAY}/{second}.mp4", "001", "cam1", "2026-01-02 03:05:05.000", 25)
+    _ = (Path(run.config.save_path) / DAY).write_bytes(b"")  # a file where the day folder should be: every re-request fails
+
+    run.collect_at_shutdown()
+
+    assert not temp.exists()
+    out = capsys.readouterr().out
+    assert "2 frame-time file(s) not transferred stay in the run metadata folder\n" in out
+    for name in (SIDECAR, f"{second}_frames.csv"):
+        assert (run.run_dir / "Test_subj001_cam1" / name).read_text() == SIDECAR_TEXT
+        assert out.count(f"Frame-time file {name} not transferred; it is in the run metadata folder as Test_subj001_cam1/{name}\n") == 1
+    assert out.count("Frame-time file ") == 2  # none for the clip
 
 
 def test_re_requests_are_skipped_as_a_whole_when_the_save_folder_is_gone(tmp_path, capsys):

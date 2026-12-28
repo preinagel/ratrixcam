@@ -3,8 +3,11 @@ tree compress_drive's three runs (run1/run2/run3) left behind, after the "prepar
 mutations described in the test brief. Scenario C and the source/destination-nesting checks
 use their own independent, minimal layouts."""
 
+import os
+import re
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -120,6 +123,51 @@ def test_confirm_listed_file_missing_at_source_is_flagged_but_does_not_block_del
     assert len(read_rows(run_dir / "deletion_log.csv")) == 1
 
 
+@pytest.mark.parametrize("extra, delete", [
+    (["--no-decode"], False),  # report only
+    (["--decode"], False),
+    (["--decode"], True),
+    (["--min_age_hours", "24"], True),  # refused: nothing is decoded
+])
+def test_confirm_prints_the_clip_count_total_time_and_rate_once(tmp_path, clips, extra, delete):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["C30"], source_root, "10-00-00")
+    _ = place_clip(clips["C30"], source_root, "10-01-00")
+    assert run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4"]).returncode == 0
+    result = run_confirm_and_delete(source_root, dest_root, extra_args=["--min_age_hours", "0", *extra], delete=delete)
+    assert result.returncode == 0, result.stderr
+    wanted = re.compile(r"2 clips in \d+:\d\d:\d\d, \d+\.\d clips/min")
+    timing = [line for line in result.stdout.splitlines() if wanted.fullmatch(line)]
+    assert len(timing) == 1
+    assert result.stdout.rindex("==== verification summary ====") < result.stdout.index(timing[0])
+    assert "\r" not in result.stdout
+
+
+def test_confirm_copied_clip_ages_from_the_copy_under_the_default_min_age(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    source = place_clip(clips["C30"], source_root, "10-00-00")
+    days_ago = time.time() - 5 * 24 * 3600
+    os.utime(source, (days_ago, days_ago))
+    assert run_compress_drive(source_root, dest_root, extra_args=["--n_threads", "4"]).returncode == 0
+
+    def inspect() -> dict[str, str]:
+        result = run_confirm_and_delete(source_root, dest_root)
+        assert result.returncode == 0, result.stderr
+        return read_log(latest_run_dir(dest_root, "confirm_"))[fname("10-00-00")]
+
+    row = inspect()  # the copy was just made, however old its source
+    assert row["status"] == "too_recent"
+    assert not is_true(row["deletable"])
+
+    past_the_gate = time.time() - 25 * 3600
+    os.utime(dest_path(dest_root, "10-00-00"), (past_the_gate, past_the_gate))
+    row = inspect()
+    assert row["status"] == "already_done"
+    assert is_true(row["deletable"])
+
+
 def test_confirm_a_reports_only_nothing_deleted(confirm_a, cd_prepared):
     assert "nothing was deleted" in confirm_a["result"].stdout
     source_root, _ = cd_prepared
@@ -152,6 +200,63 @@ def test_confirm_b_deletes_nothing(confirm_b, cd_prepared):
     source_root, _ = cd_prepared
     assert not (confirm_b["run_dir"] / "deletion_log.csv").exists()
     assert source_path(source_root, TIMES["t03"]).exists()
+
+
+def minute_times(n: int) -> list[str]:
+    return [f"10-{minute:02d}-00" for minute in range(n)]
+
+
+def test_confirm_prints_five_flagged_lines_of_one_reason_and_counts_the_rest(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    for clip_time in minute_times(8):
+        _ = place_clip(clips["C30"], source_root, clip_time)  # none has a destination copy
+
+    result = run_confirm_and_delete(source_root, dest_root)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    flagged = [line for line in lines if line.startswith("    FLAGGED ")]
+    assert len(flagged) == 5
+    assert all(line.endswith(": nothing at destination") for line in flagged)
+    more = "    3 more file(s): nothing at destination; every one is listed in action_items.csv"
+    assert lines.count(more) == 1
+    assert lines.index(more) < lines.index("==== verification summary ====")
+    assert len(read_rows(latest_run_dir(dest_root, "confirm_") / "action_items.csv")) == 8
+
+
+def test_confirm_counts_too_recent_clips_of_different_ages_as_one_reason(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    for hours, clip_time in enumerate(minute_times(7), 1):
+        _ = place_clip(clips["C30"], source_root, clip_time)
+        copy = dest_path(dest_root, clip_time)
+        place(clips["C30"], copy)
+        written = time.time() - hours * 3600
+        os.utime(copy, (written, written))
+
+    result = run_confirm_and_delete(source_root, dest_root)
+    assert result.returncode == 0, result.stderr
+    flagged = [line for line in result.stdout.splitlines() if line.startswith("    FLAGGED ")]
+    assert len(flagged) == 5 and all("h ago; --min_age_hours is 24.0" in line for line in flagged)
+    assert (
+        "    2 more file(s): destination written less than 24.0 h ago; every one is listed in action_items.csv"
+        in result.stdout.splitlines()
+    )
+
+
+def test_confirm_counts_the_decode_failures_after_the_first_five(tmp_path, clips):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    for clip_time in minute_times(7):
+        _ = place_clip(clips["C30"], source_root, clip_time)
+        place(clips["C30_corrupt"], dest_path(dest_root, clip_time))
+
+    result = run_confirm_and_delete(source_root, dest_root, extra_args=["--min_age_hours", "0", "--decode"])
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert len([line for line in lines if line.startswith("    FLAGGED ") and line.endswith(": decode failed")]) == 5
+    more = "    2 more file(s): decode failed; every one is listed in action_items.csv"
+    assert lines.count(more) == 1
+    assert lines.index(more) > next(i for i, line in enumerate(lines) if line.startswith("decoding "))
+    assert len(read_rows(latest_run_dir(dest_root, "confirm_") / "action_items.csv")) == 7
 
 
 def test_confirm_destination_inside_own_source_is_an_error(tmp_path, clips):

@@ -22,8 +22,9 @@ against the destination and, with --delete, the verified ones are deleted after 
 own typed confirmation, once per run. Then, appended to that confirm run's own terminal log,
 the run's folder is compared byte for byte with its destination copy; with --delete, a
 verified folder whose listed clips are all gone from the source is removed after its own
-typed confirmation and logged in that run's deletion_log.csv. A folder that differs, or
-whose clips remain, is kept and the reason printed. Between runs the program waits for Enter (unless --no_pause), so each
+typed confirmation and logged in that run's deletion_log.csv. A folder that differs, whose
+clips remain, or that is empty or unreadable at the source, is kept and the reason printed;
+once <root> itself is gone, no run folder is verified or deleted. Between runs the program waits for Enter (unless --no_pause), so each
 run's summary can be read. Finally the root is inventoried on the terminal: what would still
 be there after a --delete --delete_partial run, i.e. listed clips not verified deletable (a
 count; the reasons are in the run summaries), run folders kept for a reason, video and
@@ -60,6 +61,12 @@ LEFTOVER_RUN_FOLDERS = "leftover_run_folders.csv"
 LEFTOVER_UNLISTED_FILES = "leftover_unlisted_files.csv"
 LEFTOVER_FILENAMES = {LEFTOVER_LISTED_CLIPS, LEFTOVER_RUN_FOLDERS, LEFTOVER_UNLISTED_FILES}
 KEPT_NO_DELETE = "verified; --delete not set"
+# reasons a run folder is listed as kept even when no file is found in it
+SOURCE_UNVERIFIABLE = "cannot verify: source folder empty or unreadable"
+REMOVAL_FAILED = "verified; removal failed"
+ROOT_NOT_MOUNTED = "source root not mounted"
+# the operating system's own folders at a drive root (its Trash among them)
+SYSTEM_DIRNAMES = {".Trashes", ".Spotlight-V100", ".fseventsd", ".TemporaryItems", "$RECYCLE.BIN", ".DocumentRevisions-V100"}
 
 
 # ----------------------------------------------------------------------------- the runs in the folder
@@ -155,12 +162,11 @@ def transfer(src_dir: Path, dest_dir: Path) -> tuple[int, list[str]]:
 
 
 def find_run_metadata_dirs(root: Path) -> list[Path]:
-    """Every run folder under any ratrixcam_run_metadata/ folder in the tree."""
-    found: list[Path] = []
-    for container in root.rglob(RUN_METADATA_DIRNAME):
-        if container.is_dir():
-            found.extend(p for p in sorted(container.iterdir()) if p.is_dir())
-    return found
+    """Every run folder under <root>/ratrixcam_run_metadata/; no deeper folder is searched."""
+    container = root / RUN_METADATA_DIRNAME
+    if not container.is_dir():
+        return []
+    return [p for p in sorted(container.iterdir()) if p.is_dir()]
 
 
 def metadata_destination(folder: Path, destination: Path) -> Path:
@@ -293,6 +299,15 @@ def settle_run_folder(
     def short(path: Path) -> str:
         return shorten(path, source, destination)
 
+    try:
+        # rglob passes over a folder it cannot list; iterdir raises for it
+        _ = list(run.run_dir.iterdir())
+        source_files = _files(run.run_dir)
+    except OSError:
+        source_files = {}
+    if not source_files:  # nothing to compare would otherwise pass as verified
+        print(f"run folder {short(run.run_dir)} {SOURCE_UNVERIFIABLE}; kept")
+        return SOURCE_UNVERIFIABLE
     dest_dir = metadata_destination(run.run_dir, destination)
     missing, differing = compare_bytes(run.run_dir, dest_dir)
     if missing or differing:
@@ -317,8 +332,12 @@ def settle_run_folder(
     if answer.strip() != "DELETE":
         print("Run folder kept.")
         return "verified; deletion declined"
-    size = sum(_files(run.run_dir).values())
-    shutil.rmtree(run.run_dir)
+    try:
+        size = sum(_files(run.run_dir).values())
+        shutil.rmtree(run.run_dir)
+    except OSError as e:
+        print(f"ERROR: run folder {short(run.run_dir)} not removed: {e}")
+        return f"{REMOVAL_FAILED}: {e}"
     log = confirm_and_delete.append_deletion_rows(
         outcome.run_dir, [[run.run_dir, dest_dir, size, datetime.now().strftime("%Y-%m-%d %H:%M:%S")]]
     )
@@ -365,16 +384,18 @@ def inventory_leftovers(
     statuses: dict[Path, tuple[str, str, bool]],
     kept_runs: dict[str, str],
 ) -> Leftovers:
-    """Everything under root after the runs were processed, classified. `listed` maps each
-    manifest-listed clip (resolved) to its row and run id; `statuses` holds the confirm
-    status and reason of the clips a run checked; `kept_runs` the remaining run folders and
-    why they remain."""
+    """Everything under root after the runs were processed, classified; the system folders at
+    the root are not looked into. `listed` maps each manifest-listed clip (resolved) to its
+    row and run id; `statuses` holds the confirm status and reason of the clips a run
+    checked; `kept_runs` the remaining run folders and why they remain."""
     leftovers = Leftovers()
     folders_with_files: set[Path] = set()
     all_folders: set[Path] = set()
     run_folder_stats: dict[str, list[int]] = {}
     blocking_by_run: dict[str, int] = {}  # listed clips per run that --delete_partial would leave
     for path in sorted(root.rglob("*")):
+        if path.relative_to(root).parts[0] in SYSTEM_DIRNAMES:
+            continue
         if path.is_dir():
             all_folders.add(path)
             continue
@@ -409,7 +430,7 @@ def inventory_leftovers(
             leftovers.other_bytes += path.stat().st_size
             leftovers.other_folders.add(path.parent)
     for run_id, reason in kept_runs.items():
-        if run_id not in run_folder_stats:
+        if run_id not in run_folder_stats and not reason.startswith((SOURCE_UNVERIFIABLE, REMOVAL_FAILED)):
             continue
         n_blocking = blocking_by_run.get(run_id, 0)
         if reason == KEPT_NO_DELETE:
@@ -417,7 +438,7 @@ def inventory_leftovers(
                 leftovers.deletable_run_folders += 1  # would go with --delete: not a leftover
                 continue
             reason = f"{n_blocking} listed clip(s) not deletable"
-        n_files, n_bytes = run_folder_stats[run_id]
+        n_files, n_bytes = run_folder_stats.get(run_id, (0, 0))
         leftovers.run_folders.append(
             {"path": Path(RUN_METADATA_DIRNAME) / run_id, "n_files": n_files, "bytes": n_bytes, "reason": reason}
         )
@@ -508,7 +529,8 @@ def confirm(
             pass  # confirm_and_delete reports it for the runs it processes
     statuses: dict[Path, tuple[str, str, bool]] = {}
     processed = 0
-    for n, (run, run_studyname, run_prefix) in enumerate(ready, 1):
+    root_lost = removal_failed = False
+    for n, (run,run_studyname, run_prefix) in enumerate(ready, 1):
         if n > 1 and not no_pause:
             try:
                 _ = input("\nPress Enter to continue to the next run: ")
@@ -529,9 +551,16 @@ def confirm(
         processed += 1
         statuses.update(read_statuses(outcome.run_dir))
         with AppendedSection(outcome.run_dir, "run metadata folder:"):
-            kept = settle_run_folder(run, outcome, root, destination, delete=bool(options.get("delete")))
+            if root.is_dir():
+                kept = settle_run_folder(run, outcome, root, destination, delete=bool(options.get("delete")))
+            else:
+                if not root_lost:
+                    print(f"ERROR: {ROOT_NOT_MOUNTED}: {root}; no run folder is verified or deleted")
+                root_lost = True
+                kept = ROOT_NOT_MOUNTED
         if kept is not None:
             kept_runs[run.run_id] = kept
+            removal_failed = removal_failed or kept.startswith(REMOVAL_FAILED)
 
     print(f"\n==== ratrixcam folder <source> = {root}: runs not processed ====")
     for line in problems:
@@ -540,6 +569,9 @@ def confirm(
         print("none")
     print(f"runs processed: {processed} of {len(ready) + len(problems)}")
 
+    if not root.is_dir():  # an inventory of a missing root would read as empty
+        print(f"\nratrixcam folder <source> = {root} is gone: not inventoried")
+        return 1
     leftovers = inventory_leftovers(root, listed, statuses, kept_runs)
     report_leftovers(root, leftovers)
     if leftovers.has_csv_content():
@@ -551,7 +583,7 @@ def confirm(
             write_leftovers(root, leftovers)
         else:
             print("leftover files not written")
-    return 1 if problems or not processed else 0
+    return 1 if problems or root_lost or removal_failed or not processed else 0
 
 
 if __name__ == "__main__":

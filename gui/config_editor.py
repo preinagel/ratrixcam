@@ -46,6 +46,11 @@ SHIPPED_OPTIONS: dict[str, list[object]] = {
     "subject_prefix": ["subj"],
     "subjID": ["000"],
     "view": [f"cam{n}" for n in range(1, 9)],  # the fresh form's eight views
+    # 600 s = the manual's recommended clip length, balancing trade-offs between
+    # the total number of files, the speed of opening and ease of manipulating
+    # individual clips, the meaningful duration of behavior captured in a clip,
+    # and sufficient granularity of compression decisions. 60 s = the
+    # recommended clip length for rig tests.
     "time_slice": [60, 600],
     "save_path": ["/Volumes/data/"],
     "temp_path": ["/Volumes/temp/ratrixcam/"], #"temp_path": [os.path.expanduser("~/Desktop/temp/")],
@@ -135,6 +140,29 @@ def load_options(options_file: str) -> dict[str, object]:
     return data
 
 
+def set_last_config(options_file: str, path: str | None) -> None:
+    """Keep path in the options file as the config the editor opens on; None removes
+    the key. A file that cannot be written is left as it was: the load or save that
+    led here has succeeded."""
+    try:
+        data = load_options(options_file)
+        if data.get("last_config") == path:
+            return
+        if path is None:
+            del data["last_config"]
+        else:
+            data["last_config"] = path
+        write_json(options_file, data)
+    except OSError:
+        pass
+
+
+def last_config(options_file: str) -> str:
+    """The recorded config's path, or "" when none is recorded or the file is gone."""
+    path = load_options(options_file).get("last_config")
+    return path if isinstance(path, str) and os.path.isfile(path) else ""
+
+
 def config_text(data: dict[str, object]) -> str:
     """The config as written: keys in FILE_KEY_ORDER, one camera per line, like the
     hand-written configs."""
@@ -169,6 +197,31 @@ def write_json(path: str, data: object) -> None:
 
 def expand(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
+
+
+def same_path(a: str, b: str) -> bool:
+    """Whether two paths name one file, through links and, when both exist, through
+    a difference in letter case on a file system that ignores it."""
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
+
+
+def keep_previous(target: str) -> str:
+    """Copy the file at target to a dated file beside it and return the copy's path.
+    An existing file is never written over: a taken name gets a number."""
+    with open(target, "rb") as f:
+        contents = f.read()
+    stem, suffix = os.path.splitext(target)
+    base = f"{stem}.previous_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    copy = base + suffix
+    number = 1
+    while os.path.lexists(copy):
+        number += 1
+        copy = f"{base}_{number}{suffix}"
+    with open(copy, "xb") as f:
+        _ = f.write(contents)
+    return copy
 
 
 def check_config(data: object) -> list[str]:
@@ -265,6 +318,9 @@ class EditorHandler(SimpleHTTPRequestHandler):
             data["fresh"] = json.loads(json.dumps(FRESH_FORM))  # a copy: the form may edit what it gets
             self.send_json(data)
             return
+        if path == "/api/last-config":
+            self.send_json({"path": last_config(self.options_file)})
+            return
         if path == "/api/config":
             target = expand(self.query().get("path", ""))
             if not os.path.isfile(target):
@@ -277,7 +333,11 @@ class EditorHandler(SimpleHTTPRequestHandler):
             except (OSError, ValueError) as e:
                 self.send_json({"path": target, "exists": True, "error": str(e)})
                 return
-            self.send_json({"path": target, "exists": True, "config": data, "problems": check_config(data)})
+            answer: dict[str, object] = {"path": target, "exists": True, "config": data, "problems": check_config(data)}
+            # probe=1 only asks what is there (before a save): not a load
+            if self.query().get("probe") != "1" and isinstance(data, dict):
+                set_last_config(self.options_file, target)
+            self.send_json(answer)
             return
         super().do_GET()
 
@@ -285,12 +345,15 @@ class EditorHandler(SimpleHTTPRequestHandler):
         path = unquote(urlsplit(self.path).path)
         if path == "/api/options":
             if self.query().get("reset") == "1":
-                fresh = {
+                fresh: dict[str, object] = {
                     "machine_id": machine_id(),
                     "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "options": {k: list(v) for k, v in SHIPPED_OPTIONS.items()},
                     "presets": dict(PRESETS),
                 }
+                held = load_options(self.options_file)
+                if "last_config" in held:  # not a legal value: a reset keeps it
+                    fresh["last_config"] = held["last_config"]
                 write_json(self.options_file, fresh)
                 self.send_json({"ok": True})
                 return
@@ -305,6 +368,11 @@ class EditorHandler(SimpleHTTPRequestHandler):
             data["machine_id"] = machine_id()  # saving from this machine binds the file to it
             for key in ("machine_id_now", "machine_mismatch", "options_file", "fresh", "machine_name"):  # added by GET, not stored
                 _ = data.pop(key, None)
+            # only loads, saves and New change last_config: the page's copy may be old
+            _ = data.pop("last_config", None)
+            held = load_options(self.options_file)
+            if "last_config" in held:
+                data["last_config"] = held["last_config"]
             write_json(self.options_file, data)
             self.send_json({"ok": True})
             return
@@ -321,6 +389,8 @@ class EditorHandler(SimpleHTTPRequestHandler):
                         config[key] = os.path.expanduser(value)
             if not target.lower().endswith(".json"):
                 problems.append("the file name must end in .json")
+            if same_path(target, self.options_file):
+                problems.append("the config must not be saved over the editor's options file")
             if config is not None:
                 folders = {os.path.abspath(expand(str(config[k]))) for k in ("temp_path", "save_path") if config.get(k)}
                 if any(os.path.commonpath([os.path.abspath(target), f]) == f for f in folders):  # at any depth
@@ -331,15 +401,30 @@ class EditorHandler(SimpleHTTPRequestHandler):
             if problems or config is None:
                 self.send_json({"ok": False, "problems": problems}, HTTPStatus.BAD_REQUEST)
                 return
+            reply: dict[str, object] = {"ok": True, "path": target}
             try:
                 tmp = target + ".tmp"
                 with open(tmp, "w") as f:
                     _ = f.write(config_text(config))
+                if os.path.isfile(target):
+                    # a copy that cannot be made is reported; the save still happens
+                    try:
+                        reply["previous"] = keep_previous(target)
+                    except OSError as e:
+                        reply["previous_error"] = f"could not keep a copy of the previous file: {e.strerror or e}"
                 os.replace(tmp, target)
             except OSError as e:
                 self.send_json({"ok": False, "problems": [f"could not write {target}: {e.strerror or e}"]}, HTTPStatus.BAD_REQUEST)
                 return
-            self.send_json({"ok": True, "path": target})
+            set_last_config(self.options_file, target)
+            self.send_json(reply)
+            return
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_DELETE(self) -> None:
+        if unquote(urlsplit(self.path).path) == "/api/last-config":
+            set_last_config(self.options_file, None)
+            self.send_json({"ok": True})
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 

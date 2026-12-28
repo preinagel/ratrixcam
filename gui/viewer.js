@@ -25,6 +25,10 @@ const ACCOUNTING_MAX_SHARE = 0.22; // of the window height, at most, for the acc
 const WARN_S = 24 * 3600; // orange (warn): space for less than a day
 const ALARM_S = 3600; // red (alarm): space for less than an hour
 
+// the status file is written once per preview_interval; older than this many of
+// them, its drive figures are stale
+const STALE_INTERVALS = 2;
+
 const LAST = "/last/"; // serve.py keeps the last status file it served, for after cleanup
 
 const state = {
@@ -71,6 +75,13 @@ function fmtHM(d) {
 
 function fmtHMS(d) {
   return `${fmtHM(d)}:${pad2(d.getSeconds())}`;
+}
+
+// a time of an event: today as clock(d) gives it, any other day as date and
+// time to the minute
+function fmtWhen(d, clock = fmtHM, now = new Date()) {
+  if (d.toDateString() === now.toDateString()) return clock(d);
+  return `${MONTHS[d.getMonth()]} ${d.getDate()} ${fmtHM(d)}`;
 }
 
 function fmtDHM(seconds) {
@@ -283,7 +294,7 @@ function updateStills(entries) {
     cam.offline = offline;
     if (entry && entry.mtime !== cam.stillMtime && !offline) loadStill(cam, entry.mtime);
     // "updated", not "still": the file may be the offline image the camera program put there
-    cam.tile.querySelector(".seen").textContent = cam.lastSeen ? `updated ${fmtHMS(cam.lastSeen)}` : "no still yet";
+    cam.tile.querySelector(".seen").textContent = cam.lastSeen ? `updated ${fmtWhen(cam.lastSeen, fmtHMS)}` : "no still yet";
   }
 }
 
@@ -366,6 +377,13 @@ async function pollStatus() {
   }
 }
 
+// written, if the status file written then is stale at now, else null
+function staleSince(written, now, intervalS) {
+  // at least 10 s, as for the stills: one late write is not a stall
+  if (!written || now - written <= Math.max(10, STALE_INTERVALS * intervalS) * 1000) return null;
+  return written;
+}
+
 // {cls, head, body} for the drive banner, or null. Every statement of fact (not recording,
 // save drive full, clips waiting in temp) comes from a field python writes; the viewer's own
 // decisions are only the time-based colours on python's seconds_until_full.
@@ -397,10 +415,17 @@ function driveWarning() {
 
 // ---------- rendering ----------
 
-function cellHTML(label, value, cls = "") {
+// a value from a stale status file: dimmed, followed by the time of that file
+function staleHTML(html, since) {
+  if (!since) return html;
+  return `<span class="stale">${html}</span><span class="stale-mark">as of ${fmtWhen(since, fmtHMS)}</span>`;
+}
+
+function cellHTML(label, value, cls = "", since = null) {
   const span = document.createElement("span");
   span.textContent = value;
-  const v = cls ? `<span class="${cls}">${span.innerHTML}</span>` : span.innerHTML;
+  let v = cls ? `<span class="${cls}">${span.innerHTML}</span>` : span.innerHTML;
+  if (value !== "") v = staleHTML(v, since);
   const l = document.createElement("span");
   l.textContent = label;
   return `<div class="cell"><span class="inner"><span class="label">${l.innerHTML}</span>${v}</span></div>`;
@@ -415,13 +440,14 @@ function renderAccounting() {
   const save = (st && st.save_drive) || {}, temp = (st && st.temp_drive) || {};
   const warning = driveWarning();
   const level = warning ? warning.cls : "";
+  const stale = staleSince(state.statusWritten, now, previewInterval());
   // left column: the run in time; right column: the drives. Filled row by row.
   const left = [], right = [];
   left.push(cellHTML("Started", state.runStarted ? `${fmtDate(state.runStarted)} ${fmtHM(state.runStarted)}` : ""));
   left.push(cellHTML("Running for", state.runStarted ? fmtDHM((now - state.runStarted) / 1000) : ""));
   const leftKnown = save.found !== false && save.seconds_until_full != null;
   const leftCls = !leftKnown ? "" : save.seconds_until_full <= 0 ? "zero" : save.seconds_until_full < WARN_S ? "warn" : "";
-  left.push(cellHTML("Recording time left", leftKnown ? fmtDHM(save.seconds_until_full) : "", leftCls));
+  left.push(cellHTML("Recording time left", leftKnown ? fmtDHM(save.seconds_until_full) : "", leftCls, stale));
   left.push(cellHTML("Clip length", cfg ? `${Number.isInteger(cfg.time_slice / 60) ? cfg.time_slice / 60 : (cfg.time_slice / 60).toFixed(1)} min` : ""));
 
   right.push(cellHTML("Save drive", cfg ? shortPath(cfg.save_path) : ""));
@@ -431,12 +457,13 @@ function renderAccounting() {
     const free = document.createElement("span");
     free.textContent = `${pct.toFixed(0)}% used, ${fmtBytes(save.free_bytes)} free`;
     const freeCls = save.free_bytes === 0 ? "zero" : "";
-    right.push(`<div class="cell"><span class="inner"><span class="bar"><span class="bar-fill ${level}" style="width:${pct.toFixed(1)}%"></span></span><span class="${freeCls}">${free.innerHTML}</span></span></div>`);
+    const figures = `<span class="bar"><span class="bar-fill ${level}" style="width:${pct.toFixed(1)}%"></span></span><span class="${freeCls}">${free.innerHTML}</span>`;
+    right.push(`<div class="cell"><span class="inner">${staleHTML(figures, stale)}</span></div>`);
   } else {
-    right.push(cellHTML("Save drive free", freeKnown ? fmtBytes(save.free_bytes) : "", freeKnown && save.free_bytes === 0 ? "zero" : ""));
+    right.push(cellHTML("Save drive free", freeKnown ? fmtBytes(save.free_bytes) : "", freeKnown && save.free_bytes === 0 ? "zero" : "", stale));
   }
   right.push(cellHTML("Temp folder", cfg ? shortPath(cfg.temp_path) : ""));
-  right.push(cellHTML("Temp drive free", temp.free_bytes != null ? fmtBytes(temp.free_bytes) : "", temp.free_bytes === 0 ? "zero" : ""));
+  right.push(cellHTML("Temp drive free", temp.free_bytes != null ? fmtBytes(temp.free_bytes) : "", temp.free_bytes === 0 ? "zero" : "", stale));
 
   const cells = [];
   for (let i = 0; i < ACCOUNTING_ROWS; i++) cells.push(left[i] || "", right[i] || "");
@@ -447,9 +474,13 @@ function renderAccounting() {
 
 function renderBanners() {
   const banners = [];
+  const stale = staleSince(state.statusWritten, new Date(), previewInterval());
+  if (stale) {
+    banners.push({ cls: "alarm", head: `DRIVE FIGURES NOT UPDATED SINCE ${fmtWhen(stale, fmtHMS)}`, body: "The camera program has stopped writing its status file" });
+  }
   if (state.shutdown) {
     // the program is stopping or has stopped: its drive warnings no longer apply
-    const when = state.shutdown.since ? fmtHM(state.shutdown.since) : "start";
+    const when = state.shutdown.since ? fmtWhen(state.shutdown.since) : "start";
     const kind = state.shutdown.kind;
     if (kind === "stopping") banners.push({ cls: "info", head: `Recording stopped at ${when}`, body: "Shutting down" });
     else if (kind === "aborted") banners.push({ cls: "info", head: `Run aborted at ${when}`, body: "" });

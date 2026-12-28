@@ -131,6 +131,8 @@ body { display: flex; flex-direction: column; }
 #accounting .cell .label { font-size: 0.7em; margin-right: 0.8em; }
 #accounting .cell .zero { color: var(--alarm); font-weight: 600; }
 #accounting .cell .warn { color: var(--warn); }
+#accounting .cell .stale { opacity: 0.4; }
+#accounting .cell .stale-mark { margin-left: 0.6em; color: var(--warn); font-weight: 600; }
 
 #accounting .bar {
   display: inline-block; vertical-align: middle;
