@@ -404,8 +404,18 @@ def test_collect_at_shutdown_removes_an_emptied_temp_folder(tmp_path):
     assert not temp.exists()
 
 
+def set_temp_back(temp: Path) -> None:
+    """Set the time of every file in temp back an hour, as when the recorder is long gone:
+    the by-hand collection refuses files written just now."""
+    an_hour_ago = time.time() - 3600
+    for path in temp.rglob("*"):
+        if path.is_file():
+            os.utime(path, (an_hour_ago, an_hour_ago))
+
+
 def start_run_with_a_still(tmp_path):
-    """A started run whose temp holds one still, one loose screenshot and the terminal log."""
+    """A started run whose temp holds one still, one loose screenshot and the terminal log,
+    all an hour old."""
     config, config_path = make_config(tmp_path)
     run = RunMetadata(config, config_path)
     run.record_start()
@@ -413,6 +423,7 @@ def start_run_with_a_still(tmp_path):
     _ = (Path(stills_dir(config.temp_path)) / "cam_cam1_status.png").write_bytes(b"png")
     _ = (temp / "Screenshot.png").write_bytes(b"shot")
     _ = run.log_path.write_text("fake terminal log\n")
+    set_temp_back(temp)
     return run, temp
 
 
@@ -644,6 +655,20 @@ def test_an_extract_left_by_an_earlier_cleanup_is_kept_not_overwritten(tmp_path,
     assert (run.run_dir / system_log_name(run)).read_text() == "earlier extract\n"
     assert system_log_commands == []
     assert "System log extract already present from an earlier cleanup; kept:" in capsys.readouterr().out
+
+
+def test_a_partial_extract_left_behind_is_replaced(tmp_path, monkeypatch, capsys, system_log_commands):
+    """The launcher was killed while the extract was being written."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    run, _ = start_run_with_a_still(tmp_path)
+    _ = (run.temp_run_dir / f"{system_log_name(run)}.part").write_text("cut off, and longer than the new extract\n" * 10)
+
+    run.collect_at_shutdown()
+
+    assert (run.run_dir / system_log_name(run)).read_text() == SYSTEM_LOG_TEXT
+    assert not (run.run_dir / f"{system_log_name(run)}.part").exists()
+    assert len(system_log_commands) == 1
+    assert "already present" not in capsys.readouterr().out
 
 
 # ------------------------------------------------- the save drive check at the stop click
@@ -1133,26 +1158,111 @@ def test_by_hand_a_fresh_status_file_blocks_and_an_old_one_does_not(tmp_path, ca
     assert not temp.exists()
 
 
+def test_by_hand_a_file_written_just_now_blocks_without_a_status_file(tmp_path, capsys):
+    """The launcher, which writes the status file, died; a camera server still records."""
+    run, temp = start_run_with_a_still(tmp_path)
+    clip = temp / "Test_subj001_cam1" / "subj001_cam1_20260102_03-04-05.mp4"
+    clip.parent.mkdir()
+    _ = clip.write_bytes(b"still growing")
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 1
+
+    out = capsys.readouterr().out
+    assert re.search(rf"ERROR: files in {re.escape(str(temp))} were written \d+ s ago: a recorder seems to be running; stop it first\n", out)
+    assert clip.exists() and (temp / "Screenshot.png").exists()
+    assert run.log_path.read_text() == "fake terminal log\n"
+
+    set_temp_back(temp)
+    assert main(["-c", str(run.config_path), "--yes"]) == 0
+    assert not temp.exists()
+
+
+def manifest_paths(run: RunMetadata) -> list[str]:
+    """The clips the first camera's manifest lists once the run is on the save drive."""
+    with open(manifests_dir(run.config.save_path, run.run_id) / "subj001_cam1_manifest.csv", newline="") as f:
+        return [row["path"] for row in csv.DictReader(f)]
+
+
 def test_by_hand_the_manifest_rows_an_earlier_cleanup_added_are_not_added_again(tmp_path, capsys):
     """An abort's cleanup adds the rows and leaves temp; so does a normal cleanup whose move
-    to the save drive failed. Either leaves its count line in the terminal log."""
+    to the save drive failed."""
     run, temp = start_run_with_a_still(tmp_path)
     warning = manifest_warning("subj001_cam1_manifest.csv", f"{DAY}/b.mp4", "001", "cam1", "2026-01-02 03:05:05.000", 25)
     _ = run.log_path.write_text(warning + "\n")
     run.collect_at_shutdown(abort=True)  # adds the row
-    count_line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("Manifest rows added at cleanup"))
-    _ = run.log_path.write_text(f"{warning}\n{count_line}\n")  # as the terminal log keeps it
-    make_status_old(temp)
+    assert "Manifest rows added at cleanup: 1\n" in capsys.readouterr().out
+    set_temp_back(temp)
 
     assert main(["-c", str(run.config_path), "--yes"]) == 0
 
-    with open(manifests_dir(run.config.save_path, run.run_id) / "subj001_cam1_manifest.csv", newline="") as f:
-        assert [row["path"] for row in csv.DictReader(f)] == [f"{DAY}/b.mp4"]
-    out = capsys.readouterr().out
-    assert "an earlier cleanup added the manifest rows: they will not be added again" in out
-    assert "Manifest rows were already added by an earlier cleanup; not added again" in out
-    assert "Manifest rows added at cleanup" not in out
+    assert manifest_paths(run) == [f"{DAY}/b.mp4"]
+    assert "Manifest rows added at cleanup: 0 (1 already present)\n" in capsys.readouterr().out
     assert not temp.exists()
+
+
+def test_by_hand_a_row_the_first_cleanup_could_not_add_is_added(tmp_path, monkeypatch, capsys):
+    run, temp = start_run_with_a_still(tmp_path)
+    warnings = [
+        manifest_warning("subj001_cam1_manifest.csv", f"{DAY}/{name}.mp4", "001", "cam1", "2026-01-02 03:05:05.000", 25) for name in ("a", "b")
+    ]
+    _ = run.log_path.write_text("\n".join(warnings) + "\n")
+
+    def refuse_b(manifest_path: str, path: str, subjID: str, view: str, clip_start: str, crf: int | str) -> None:
+        if path.endswith("b.mp4"):
+            raise OSError(28, "No space left on device")
+        write_row(manifest_path, path, subjID, view, clip_start, crf)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ratrixcam_run_metadata, "write_row", refuse_b)
+        run.collect_at_shutdown(abort=True)
+    assert "Manifest rows added at cleanup: 1 (1 could not be added)\n" in capsys.readouterr().out
+    set_temp_back(temp)
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 0
+
+    assert manifest_paths(run) == [f"{DAY}/a.mp4", f"{DAY}/b.mp4"]
+    assert "Manifest rows added at cleanup: 1 (1 already present)\n" in capsys.readouterr().out
+
+
+def test_by_hand_a_summary_already_on_the_save_drive_is_kept(tmp_path, capsys):
+    """The run folder moved, but the terminal log stayed behind in temp."""
+    run = start_run_with_two_cameras(tmp_path)
+    run.collect_at_shutdown()
+    summary = manifests_dir(run.config.save_path, run.run_id) / SUMMARY
+    before = summary.read_text()
+    assert "001,cam1,2026-01-02 03:04:05,2026-01-02 03:06:05,3" in before
+    temp = Path(run.config.temp_path)
+    temp.mkdir()
+    _ = run.log_path.write_text("fake terminal log\n")
+    set_temp_back(temp)
+    _ = capsys.readouterr()
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 0
+
+    assert summary.read_text() == before
+    out = capsys.readouterr().out
+    assert out.count("Run summary kept: the one already on the save drive\n") == 1 and "Run summary written" not in out
+
+
+def test_by_hand_rows_reported_after_the_run_folder_moved_go_into_the_manifest_on_the_save_drive(tmp_path, capsys):
+    """The run folder moved with its complete manifests; the terminal log, with a warning for
+    a clip the first cleanup could not add, stayed behind in temp."""
+    run = start_run_with_two_cameras(tmp_path)
+    run.collect_at_shutdown()
+    assert manifest_paths(run) == [f"{DAY}/05.mp4", f"{DAY}/06.mp4", f"{DAY}/04.mp4"]
+    temp = Path(run.config.temp_path)
+    temp.mkdir()
+    listed = manifest_warning("subj001_cam1_manifest.csv", f"{DAY}/06.mp4", "001", "cam1", "2026-01-02 03:06:05.678", 25)
+    missing = manifest_warning("subj001_cam1_manifest.csv", f"{DAY}/07.mp4", "001", "cam1", "2026-01-02 03:07:05.678", 25)
+    _ = run.log_path.write_text(f"{listed}\n{missing}\n")
+    set_temp_back(temp)
+    _ = capsys.readouterr()
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 0
+
+    assert manifest_paths(run) == [f"{DAY}/05.mp4", f"{DAY}/06.mp4", f"{DAY}/04.mp4", f"{DAY}/07.mp4"]
+    assert not (temp_manifests_dir(run.config.temp_path)).exists()
+    assert "Manifest rows added at cleanup: 1 (1 already present)\n" in capsys.readouterr().out
 
 
 def test_by_hand_a_config_that_does_not_load_ends_it_before_temp_is_looked_at(tmp_path, capsys):

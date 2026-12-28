@@ -62,6 +62,23 @@ def test_a_file_where_the_folder_should_be_is_a_warning_and_is_left_alone(tmp_pa
     assert in_the_way.read_text() == "a file\n"
 
 
+def test_a_copy_cut_short_leaves_nothing_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    root, folders, _ = make_runs(tmp_path, "run1")
+
+    def half_a_copy(source: Path, target: Path) -> None:
+        _ = target.write_bytes(source.read_bytes()[:5])
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("shutil.copy2", half_a_copy)
+        assert wrapper.place_sidecars([root / SIDECAR], folders[0]) == (0, [SIDECAR])
+    assert f"WARNING: {SIDECAR} could not be copied into {folders[0]}: No space left on device\n" in capsys.readouterr().out
+    assert list(folders[0].iterdir()) == []
+    # the next pass places it whole
+    assert wrapper.place_sidecars([root / SIDECAR], folders[0]) == (1, [])
+    assert (folders[0] / SIDECAR).read_text() == "clock offset\n"
+
+
 def test_a_folder_of_the_sidecar_s_name_counts_as_different_content(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     root, folders, _ = make_runs(tmp_path, "run1")
     (folders[0] / SIDECAR).mkdir()

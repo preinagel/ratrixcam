@@ -72,10 +72,11 @@ def cameras_are_distinct(config: Config) -> bool:
     return ok
 
 
-def calibration_cameras_present(calibration: Calibration) -> bool:
+def calibration_cameras_present(calibration: Calibration, n_cameras: int | None = None) -> bool:
     """False, with messages, if a camera the calibration was made with is not the one on its
-    port now. A calibration that records no camera identities, or an inventory that cannot
-    be read, gives a warning and no refusal."""
+    port now. Entries beyond n_cameras, the number of cameras in the config, are not checked.
+    A calibration that records no camera identities, or an inventory that cannot be read or
+    comes back empty, gives a warning and no refusal."""
     if not any(entry.records_identity() for entry in calibration.cameras):
         print(
             "WARNING: the calibration file records no camera identities (made before the check, or "
@@ -83,13 +84,13 @@ def calibration_cameras_present(calibration: Calibration) -> bool:
         )
         return True
     inventory = read_camera_inventory()
-    if inventory is None:
+    if not inventory:  # None, or a camera report that came back empty
         print("WARNING: the camera inventory could not be read; the calibration's camera identities are not checked")
         return True
     if any(usb_ids_unread(camera) for camera in inventory):
         print("WARNING: the USB report could not be read; the calibration's camera identities are not checked")
         return True
-    mismatches = calibration_mismatches(calibration, inventory)
+    mismatches = calibration_mismatches(calibration, inventory, n_cameras)
     for message in mismatches:
         print(f"ERROR: {message}")
     if mismatches:
@@ -125,13 +126,13 @@ TEMP_STOP_CLIP_LENGTHS = 3
 def temp_drive_stop_reason(config: Config, rate: float | None) -> str | None:
     """Why the run must stop now, when the temp drive has less than
     TEMP_STOP_CLIP_LENGTHS clip lengths of recording left at this write rate
-    (None: the assumed rate for this rig's camera count); None while there is
-    room, or when the drive cannot be queried."""
+    (None, or a rate of 0 or less: the assumed rate for this rig's camera
+    count); None while there is room, or when the drive cannot be queried."""
     try:
         free = shutil.disk_usage(config.temp_path).free
     except OSError:
         return None
-    seconds = seconds_until_full(free, rate if rate is not None else write_rate(len(config.cameras)))
+    seconds = seconds_until_full(free, rate if rate is not None and rate > 0 else write_rate(len(config.cameras)))
     if seconds >= TEMP_STOP_CLIP_LENGTHS * config.time_slice:
         return None
     room = f"{free / 1e9:.1f} GB" if free >= 1e9 else f"{free / 1e6:.1f} MB"
@@ -142,28 +143,47 @@ def status_update_loop(window: tk.Tk, state: State, status: StatusWriter, interv
     """Every preview_interval: write the status file the viewer reads, with the drive checks
     and the one-line terminal notices of the save drive's transitions that come with it. A
     temp drive that is nearly full stops the run from here: the window is closed, which ends
-    the main loop, and the poll is not scheduled again."""
-    cameras_alive = state.camera_process is not None and state.camera_process.is_alive()
-    status.write(cameras_alive=cameras_alive)
-    if cameras_alive and not state.stopping and state.hard_stop_reason is None and state.config is not None:
-        reason = temp_drive_stop_reason(state.config, status.rate)
-        if reason is not None:
-            state.hard_stop_reason = reason
-            print(STOP_BANNER)
-            print(f"ERROR: {reason}: stopping the run")
-            status.recording = False
-            status.write(
-                cameras_alive=True,
-                state="stopping",
-                message="Temp drive nearly full: the run is being stopped",
-                force=True,
-            )
-            # no window, so no Replace SSD dialog: a full temp drive cannot wait
-            # for a human, and a failed save drive check aborts the run
-            _ = stop_requested(state, None)
-            close_window(window)
-            return
-    _ = window.after(interval_ms, status_update_loop, window, state, status, interval_ms)
+    the main loop, and the poll is not scheduled again. An error in either part is a WARNING,
+    and the poll goes on."""
+    window_closed = False
+    try:
+        cameras_alive = state.camera_process is not None and state.camera_process.is_alive()
+        try:
+            status.write(cameras_alive=cameras_alive)
+        except Exception as e:
+            print(f"WARNING: status poll: {type(e).__name__}: {e}")
+        try:
+            if cameras_alive and not state.stopping and state.hard_stop_reason is None and state.config is not None:
+                reason = temp_drive_stop_reason(state.config, status.rate)
+                if reason is not None:
+                    state.hard_stop_reason = reason
+                    window_closed = True  # the run ends here, whatever the steps below do
+                    try:
+                        print(STOP_BANNER)
+                        print(f"ERROR: {reason}: stopping the run")
+                        status.recording = False
+                        status.write(
+                            cameras_alive=True,
+                            state="stopping",
+                            message="Temp drive nearly full: the run is being stopped",
+                            force=True,
+                        )
+                        # no window, so no Replace SSD dialog: a full temp drive
+                        # cannot wait for a human, and a failed save drive check
+                        # aborts the run
+                        _ = stop_requested(state, None)
+                    finally:
+                        close_window(window)
+        except Exception as e:
+            print(f"WARNING: status poll: {type(e).__name__}: {e}")
+    finally:
+        if not window_closed:
+            try:
+                _ = window.after(interval_ms, status_update_loop, window, state, status, interval_ms)
+            except tk.TclError:
+                # the window is gone: a signal's shutdown ran inside this poll,
+                # and its SystemExit must go on
+                pass
 
 
 VIEWER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui", "serve.py")
@@ -654,7 +674,7 @@ def main():
         if calibration is None:
             return
         print(f"Calibration of {calibration.calibrated} loaded from {os.path.basename(calibration_file)}")
-        if not calibration_cameras_present(calibration):
+        if not calibration_cameras_present(calibration, len(config.cameras)):
             return
     else:
         print(f"No calibration file at {calibration_file}: each camera's frame rate is measured at launch instead")

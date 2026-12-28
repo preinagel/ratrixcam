@@ -57,6 +57,10 @@ SOLO_DISCARD_S = 3.0
 SOLO_MEASURE_S = 6.0
 # Seconds per camera in all, with the open and the release; for the terminal.
 SOLO_TOTAL_S = 10
+# A measured rate below this fraction of the requested one is not used: a
+# camera reopened within a minute of a stop can deliver almost nothing for a
+# while, and its clips would be labelled with that rate for the whole run.
+SOLO_MIN_RATE_FRACTION = 0.5
 
 
 def measure_cameras_alone(
@@ -66,33 +70,44 @@ def measure_cameras_alone(
 ) -> Calibration | None:
     """The rate each configured camera delivers while no other streams: each is opened in
     index order in its requested mode, streams for SOLO_DISCARD_S, is measured for
-    SOLO_MEASURE_S and released before the next is opened. A camera that fails is left out
-    after a WARNING, and its server measures it at launch; None, after a WARNING, when every
+    SOLO_MEASURE_S and released before the next is opened. A camera that fails, raises, or
+    delivers less than SOLO_MIN_RATE_FRACTION of the requested rate is left out after a
+    WARNING, and its server measures it at launch; None, after a WARNING, when every
     camera failed. No camera may be streaming, and camera k must be index k: the caller
     checks. open_capture and measure can be replaced so that no device is needed."""
     entries: list[CameraCalibration] = []
     for index, camera in enumerate(config.cameras):
         name = camera_name(config.subject_prefix, camera.subjID, camera.view)
         width, height, fps = camera.width or config.default_width, camera.height or config.default_height, camera.fps or config.default_fps
-        capture = open_capture(index)
         try:
-            _ = capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            _ = capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-            _ = capture.set(cv2.CAP_PROP_FPS, fps)
-            if not capture.isOpened():
-                print(f"WARNING: camera {name} not measured alone: did not open at index {index}")
-                continue
-            if measure(capture, SOLO_DISCARD_S) is None:
-                print(f"WARNING: camera {name} not measured alone: delivered no frames")
-                continue
-            started = time.monotonic()
-            measured = measure(capture, SOLO_MEASURE_S)
-            seconds = time.monotonic() - started
-        finally:
-            capture.release()
+            capture = open_capture(index)
+            try:
+                _ = capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                _ = capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                _ = capture.set(cv2.CAP_PROP_FPS, fps)
+                if not capture.isOpened():
+                    print(f"WARNING: camera {name} not measured alone: did not open at index {index}")
+                    continue
+                if measure(capture, SOLO_DISCARD_S) is None:
+                    print(f"WARNING: camera {name} not measured alone: delivered no frames")
+                    continue
+                started = time.monotonic()
+                measured = measure(capture, SOLO_MEASURE_S)
+                seconds = time.monotonic() - started
+            finally:
+                capture.release()
+        except Exception as e:  # one camera's fault must not end the supervisor
+            print(f"WARNING: camera {name} not measured alone: {type(e).__name__}: {e}")
+            continue
         if measured is None or measured.frames < 2:  # one frame gives no rate
             frames = measured.frames if measured is not None else 0
             print(f"WARNING: camera {name} not measured alone: delivered {frames} frame(s) in its measurement")
+            continue
+        if measured.rate < SOLO_MIN_RATE_FRACTION * fps:
+            print(
+                f"WARNING: camera {name} measured alone at {measured.rate:.2f} fps, under half the {fps} requested: left out; "
+                + "its rate is measured at launch instead"
+            )
             continue
         print(
             f"Solo measurement: camera {name} {measured.rate:.2f} fps (uncertainty {measured.uncertainty:.2f}) "

@@ -35,6 +35,7 @@ from ratrixcam_naming import (
     camera_name,
     code_version,
     manifest_filename,
+    manifests_dir,
     parse_manifest_warning,
     run_id as new_run_id,
     run_metadata_dir,
@@ -62,13 +63,13 @@ STOP_SPACE_FACTOR = 11
 SUMMARY_FILENAME = "summary_by_subj_and_view.csv"
 SUMMARY_FIELDS = ["subjID", "view", "start", "end", "file_count"]
 SUMMARY_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-# how the line counting the rows added to the manifests begins; main() looks
-# for it in the terminal log to know that an earlier cleanup (an abort's, or
-# one whose move to the save drive failed) has added them already
-ROWS_ADDED_LINE = "Manifest rows added at cleanup"
 # a status file younger than this many preview intervals means that a recorder
 # is running: it writes the file once per interval
 RUNNING_STATUS_INTERVALS = 3
+# seconds: any file in temp written more recently than this means the same.
+# Only the launcher writes the status file; if it died, the supervisor and the
+# camera servers record on, and their clips and stills keep changing
+RECENT_WRITE_S = 60
 # the extract of the macOS unified log, written into the run folder at shutdown:
 # the system prunes its own store within days, and that log is the only record of
 # what the machine was doing around a stall
@@ -276,7 +277,7 @@ class RunMetadata:
         except OSError as e:
             print(f"WARNING: could not write the provisional config copy to {self.short(self.run_dir)}: {e.strerror or e}")
 
-    def collect_at_shutdown(self, abort: bool = False, add_manifest_rows: bool = True) -> None:
+    def collect_at_shutdown(self, abort: bool = False) -> None:
         """After the cameras have stopped: add to the per-camera manifests every row the
         cameras reported they could not write (read back from this run's terminal log);
         write the per-camera run summary beside the manifests (_write_run_summary);
@@ -295,8 +296,7 @@ class RunMetadata:
         saying why. With abort=True (the user chose Abort) only the manifest rows are added:
         nothing is transferred, gathered or moved, temp stays exactly as the cameras left it
         plus the closed terminal log, and the next launch refuses to start until temp is
-        renamed. main() takes it from there, with add_manifest_rows=False so that the rows
-        are not added again."""
+        renamed. main() takes it from there; rows already added are not added again."""
         if self._collected:
             return
         self._collected = True
@@ -308,10 +308,7 @@ class RunMetadata:
             print("Partial copies (.part) of clips may remain on the save drive; a later cleanup replaces them")
         else:
             print(f"Collecting the run metadata as {RUN_METADATA_DIRNAME}/{self.run_id}")
-        if add_manifest_rows:
-            self._add_unwritten_manifest_rows()
-        else:
-            print("Manifest rows were already added by an earlier cleanup; not added again")
+        self._add_unwritten_manifest_rows()
         if not abort:
             self._write_run_summary()
             self._extract_system_log()
@@ -615,24 +612,35 @@ class RunMetadata:
     def _add_unwritten_manifest_rows(self) -> None:
         """Every manifest-warning line in this run's terminal log becomes a row in that
         camera's manifest in the temp folder (created with its header if the camera never
-        managed to write one), with row_written = now."""
+        managed to write one), with row_written = now. A clip the manifest already lists is
+        skipped, so that a second cleanup adds only what the first could not. Once the
+        manifests have moved to the save drive (the run folder is there and temp has no
+        manifests folder), the rows go into the manifests there: a new temp manifest would
+        replace the complete one at the move."""
         if not self.log_path.exists():
             print("WARNING: no terminal log for this run; manifest rows reported as unwritten cannot be added")
             return
-        added, failed = 0, 0
+        folder = temp_manifests_dir(self.config.temp_path)
+        if not folder.exists() and manifests_dir(self.config.save_path, self.run_id).is_dir():
+            folder = manifests_dir(self.config.save_path, self.run_id)
+        added, present, failed = 0, 0, 0
         with open(self.log_path, errors="replace") as log:
             for line in log:
                 fields = parse_manifest_warning(line)
                 if fields is None:
                     continue
-                manifest_path = str(temp_manifests_dir(self.config.temp_path) / fields["manifest"])
+                manifest_path = str(folder / fields["manifest"])
+                if fields["path"] in _listed_paths(manifest_path):
+                    present += 1
+                    continue
                 try:
                     write_row(manifest_path, fields["path"], fields["subjID"], fields["view"], fields["clip_start"], fields["crf"])
                     added += 1
                 except OSError as e:
                     failed += 1
                     print(f"WARNING: could not add {fields['path']} to {self.short(manifest_path)} at cleanup: {e.strerror or e}")
-        print(f"{ROWS_ADDED_LINE}: {added}" + (f" ({failed} could not be added)" if failed else ""))
+        notes = ([f"{present} already present"] if present else []) + ([f"{failed} could not be added"] if failed else [])
+        print(f"Manifest rows added at cleanup: {added}" + (f" ({', '.join(notes)})" if notes else ""))
 
     def _write_run_summary(self) -> None:
         """Write SUMMARY_FILENAME beside the manifests: one line per camera of the config,
@@ -640,8 +648,13 @@ class RunMetadata:
         rows, and the number of rows. A camera whose manifest has no rows, or that has no
         manifest because it closed no clip, gets empty times and a count of 0. One whose
         manifest cannot be read is left out with a WARNING. A failure to write is a WARNING
-        only."""
+        only. With no manifests folder in temp and a summary already in the run's folder on
+        the save drive, nothing is written: the manifests have moved there."""
         folder = temp_manifests_dir(self.config.temp_path)
+        if not folder.exists() and (manifests_dir(self.config.save_path, self.run_id) / SUMMARY_FILENAME).exists():
+            # a summary of no manifests, all zeros, would replace it at the move
+            print("Run summary kept: the one already on the save drive")
+            return
         summary: list[dict[str, str | int]] = []
         for camera in sorted(self.config.cameras, key=lambda c: (c.subjID, c.view)):
             manifest = folder / manifest_filename(camera_name(self.config.subject_prefix, camera.subjID, camera.view))
@@ -668,12 +681,14 @@ class RunMetadata:
         """Write the macOS unified log's entries since the run's start, filtered by
         SYSTEM_LOG_PREDICATE, into the run's metadata folder. The store reaches back a few
         days only, so the extract of a long run, or of one collected by hand days later,
-        holds what is left of it. An extract that fails or takes longer than
-        SYSTEM_LOG_TIMEOUT is a WARNING only, and its partial file is removed."""
+        holds what is left of it. It is written under a .part name and takes its own once
+        complete. An extract that fails or takes longer than SYSTEM_LOG_TIMEOUT is a WARNING
+        only, and its partial file is removed."""
         if sys.platform != "darwin":
             print("System log extract skipped: not macOS")
             return
         path = self.temp_run_dir / SYSTEM_LOG_FILENAME.format(run_id=self.run_id)
+        partial = path.with_name(path.name + ".part")
         try:
             # an earlier cleanup (one whose move to the save drive failed) may
             # have left an extract made while the store still held the run:
@@ -686,11 +701,12 @@ class RunMetadata:
         command = ["log", "show", "--start", self.started.strftime("%Y-%m-%d %H:%M:%S"), "--style", "compact", "--predicate", SYSTEM_LOG_PREDICATE]
         try:
             self.temp_run_dir.mkdir(parents=True, exist_ok=True)
-            with open(path, "w") as out:
+            with open(partial, "w") as out:
                 result = subprocess.run(command, stdout=out, stderr=subprocess.PIPE, text=True, errors="replace", timeout=SYSTEM_LOG_TIMEOUT)
             if result.returncode == 0:
-                with open(path, "rb") as f:
+                with open(partial, "rb") as f:
                     count = sum(1 for _ in f)
+                os.replace(partial, path)
                 print(f"System log extract: {count} lines written to {self.short(path)}")
                 return
             reason = (result.stderr.strip().splitlines() or [f"exit code {result.returncode}"])[0]
@@ -700,9 +716,9 @@ class RunMetadata:
         except OSError as e:
             print(f"WARNING: system log extract failed: {_error_text(e)}")
         try:
-            path.unlink(missing_ok=True)
+            partial.unlink(missing_ok=True)
         except OSError as e:
-            print(f"WARNING: could not remove the partial system log extract {self.short(path)}: {_error_text(e)}")
+            print(f"WARNING: could not remove the partial system log extract {self.short(partial)}: {_error_text(e)}")
 
 
 def _started_from_run_id(run_id: str) -> datetime:
@@ -711,6 +727,15 @@ def _started_from_run_id(run_id: str) -> datetime:
     if match is None:
         raise ValueError(f"no start time in the run id {run_id}")
     return datetime.strptime(match.group(1), "%Y%m%d_%H%M%S")
+
+
+def _listed_paths(manifest: str) -> set[str]:
+    """The path of every row of a manifest; empty when it is absent or cannot be read."""
+    try:
+        with open(manifest, newline="") as f:
+            return {row["path"] for row in csv.DictReader(f)}
+    except (OSError, KeyError, ValueError, csv.Error):
+        return set()
 
 
 def _clip_starts(manifest: Path) -> list[str]:
@@ -779,6 +804,20 @@ def _remove_if_empty(folder: Path) -> bool:
     return True
 
 
+def _newest_write(folder: Path) -> float | None:
+    """The modification time of the most recently written regular file anywhere under folder;
+    None when there is none."""
+    newest: float | None = None
+    for path in folder.rglob("*"):
+        try:
+            if path.is_file():
+                modified = path.stat().st_mtime
+                newest = modified if newest is None else max(newest, modified)
+        except OSError:
+            continue  # gone since it was listed
+    return newest
+
+
 def main(argv: list[str] | None = None) -> int:
     """Collect by hand a run that its launcher did not collect: find the run id from the one
     terminal log left in the config's temp folder, show what will be done, ask unless --yes,
@@ -815,16 +854,14 @@ def main(argv: list[str] | None = None) -> int:
         if age < RUNNING_STATUS_INTERVALS * config.preview_interval:
             print(f"ERROR: the status file was written {age:.0f} s ago: a recorder seems to be running; stop it first")
             return 1
+    written = _newest_write(temp)
+    if written is not None and time.time() - written < RECENT_WRITE_S:
+        print(f"ERROR: files in {temp} were written {max(0.0, time.time() - written):.0f} s ago: a recorder seems to be running; stop it first")
+        return 1
 
-    with open(log_path, errors="replace") as f:
-        rows_added = any(ROWS_ADDED_LINE in line for line in f)
     print(f"Run to collect: {found_id}")
     print(f"Temp folder: {config.temp_path}")
     print(f"Save folder: {config.save_path}")
-    if rows_added:
-        print("The terminal log shows that an earlier cleanup added the manifest rows: they will not be added again")
-    else:
-        print("The terminal log shows no earlier cleanup: manifest rows reported as unwritten will be added")
     if not assume_yes:
         try:
             answer = input("Collect this run now? [y/N] ")
@@ -841,7 +878,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if not run.start_terminal_log():
         return 1
-    run.collect_at_shutdown(add_manifest_rows=not rows_added)
+    run.collect_at_shutdown()
     return 0 if run.run_dir.is_dir() and not run.temp_run_dir.exists() else 1
 
 

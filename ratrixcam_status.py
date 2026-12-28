@@ -38,8 +38,17 @@ CLIP_SETTLE_S = 13
 # between a writer's flushes to the file, and well under CLIP_SETTLE_S
 OPEN_CLIP_WINDOW_S = 5
 # seconds: a camera whose newest found clip ended more than this long ago is
-# offline and leaves the write rates until its clips resume
+# offline and leaves the write rates until its clips resume; longer with long
+# clips (offline_after_s)
 OFFLINE_AFTER_S = 3600
+
+
+def offline_after_s(time_slice: int) -> float:
+    """Seconds after the end of a camera's newest found clip before it counts as offline,
+    with clips of this length."""
+    # a healthy camera's newest found clip can be up to two clip lengths plus
+    # the settle time old, since the manifests are read once per clip length
+    return max(OFFLINE_AFTER_S, 3 * time_slice)
 
 
 class WriteRates(NamedTuple):
@@ -72,7 +81,7 @@ class WriteRateEstimate:
     CONSERVATIVE, its CONSERVATIVE_PERCENTILE clip size over the clip length. Every projection
     uses the rig's average rate while the save drive has more than CONSERVATIVE_BELOW_S left at
     it, and the conservative rate below that or when the save drive cannot be queried.
-    A camera whose newest found clip ended more than OFFLINE_AFTER_S ago is offline: it counts
+    A camera whose newest found clip ended more than offline_after_s ago is offline: it counts
     0 in both rates while it is away, and once its clips resume the time it was away is left
     out of its run time.
     Everything here runs in the launcher: the cameras are not involved."""
@@ -84,6 +93,8 @@ class WriteRateEstimate:
         self.names: list[str] = [camera_name(config.subject_prefix, c.subjID, c.view) for c in config.cameras]
         self.found: dict[str, dict[str, int]] = {name: {} for name in self.names}  # camera name -> clip path -> size
         self.recorded_until: datetime | None = None  # the end of the newest found clip: the time the inventory covers
+        # camera name -> the starts of its found clips, sorted
+        self.starts: dict[str, list[datetime]] = {name: [] for name in self.names}
         # camera name -> the end of its own newest found clip
         self.camera_recorded_until: dict[str, datetime] = {}
         # camera name -> seconds it was offline before clips resumed; an
@@ -91,7 +102,9 @@ class WriteRateEstimate:
         self.offline_s: dict[str, float] = {name: 0.0 for name in self.names}
         self._next_check: datetime | None = None  # the manifests are checked once per clip length
         self._announced: bool = False
-        self._lock: threading.Lock = threading.Lock()
+        # reentrant: the launcher's signal handler runs the shutdown on the main
+        # thread, which may be inside rates() at that moment
+        self._lock: threading.RLock = threading.RLock()
 
     def measured(self) -> bool:
         """Whether every configured camera has at least one found clip."""
@@ -99,8 +112,8 @@ class WriteRateEstimate:
 
     def offline_cameras(self) -> list[str]:
         """The cameras offline now, sorted: the newest found clip ended more than
-        OFFLINE_AFTER_S ago. A camera with no found clip yet is not among them."""
-        ended_before = self.now() - timedelta(seconds=OFFLINE_AFTER_S)
+        offline_after_s ago. A camera with no found clip yet is not among them."""
+        ended_before = self.now() - timedelta(seconds=offline_after_s(self.config.time_slice))
         return sorted(name for name, ended in self.camera_recorded_until.items() if ended < ended_before)
 
     def average_rate(self) -> float:
@@ -158,23 +171,30 @@ class WriteRateEstimate:
         settled_before = now - timedelta(seconds=self.config.time_slice + CLIP_SETTLE_S)
         for name in self.names:
             manifest = temp_manifests_dir(self.config.temp_path) / manifest_filename(name)
+            found_before = len(self.starts[name])
             for path, started in self._listed_clips(manifest):
                 if path in self.found[name] or started > settled_before:
                     continue
                 size = self._size(path, name)
                 if size is not None:
                     self.found[name][path] = size
+                    self.starts[name].append(started)
                     ended = started + timedelta(seconds=self.config.time_slice)
                     if self.recorded_until is None or ended > self.recorded_until:
                         self.recorded_until = ended
-                    previous = self.camera_recorded_until.get(name)
-                    if previous is None or ended > previous:
-                        self.camera_recorded_until[name] = ended
-                        # from the end of the clip before to this one's start:
-                        # the time between the two starts less a clip length
-                        away = (started - previous).total_seconds() if previous is not None else 0.0
-                        if away > OFFLINE_AFTER_S:
-                            self.offline_s[name] += away
+            if len(self.starts[name]) > found_before:
+                self._account_time_away(name)
+
+    def _account_time_away(self, name: str) -> None:
+        """Recompute, from all of the camera's found clips in order of their start, the end of
+        the newest and the time the camera was offline between them, so that a clip found late,
+        from inside a gap, takes the gap back."""
+        starts = self.starts[name]
+        starts.sort()
+        self.camera_recorded_until[name] = starts[-1] + timedelta(seconds=self.config.time_slice)
+        # from the end of each clip to the start of the next
+        gaps = [(after - before).total_seconds() - self.config.time_slice for before, after in zip(starts, starts[1:])]
+        self.offline_s[name] = sum((gap for gap in gaps if gap > offline_after_s(self.config.time_slice)), 0.0)
 
     @staticmethod
     def _listed_clips(manifest: Path) -> list[tuple[str, datetime]]:
@@ -247,7 +267,9 @@ class StatusWriter:
         self.recording: bool = True
         self._last_write: float = 0.0
         self._closed: bool = False
-        self._lock: threading.Lock = threading.Lock()
+        # reentrant, as in WriteRateEstimate: the shutdown started by a signal
+        # calls write() on the thread that may be inside it
+        self._lock: threading.RLock = threading.RLock()
         self._save_found: bool = True  # launch checked the drive, so a run starts healthy
         self._save_accepting: bool = True
         self._write_failed: bool = False

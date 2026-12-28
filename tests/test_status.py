@@ -539,20 +539,7 @@ def test_clips_listed_out_of_order_count_like_clips_in_order(tmp_path: Path, mon
 
 
 # clips 1, 40 and 80 are never more than an hour apart; 1 and 80 alone are
-@pytest.mark.parametrize(
-    "order",
-    [
-        (1, 40, 80),
-        pytest.param(
-            (1, 80, 40),
-            marks=pytest.mark.xfail(
-                reason="_check_manifests adds the hour or more before a clip to offline_s and never takes it back "
-                + "when a clip from within that time is found after it: the average rate comes out too high",
-                strict=True,
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("order", [(1, 40, 80), (1, 80, 40)])
 def test_a_clip_found_late_shows_that_the_camera_was_not_away(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[int, ...]):
     w = writer(tmp_path)
     save_free(monkeypatch, 10**12)
@@ -563,6 +550,18 @@ def test_a_clip_found_late_shows_that_the_camera_was_not_away(tmp_path: Path, mo
     assert len(w.write_rate.found[CAMERA]) == 3
     assert w.write_rate.offline_s[CAMERA] == 0
     assert rate == 18 * MB / (80 * 60)
+
+
+def test_with_long_clips_a_camera_is_offline_only_after_three_clip_lengths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """With 1-h clips a healthy camera's newest found clip can be over two hours old."""
+    save_free(monkeypatch, 10**12)
+    w = writer(tmp_path, time_slice=3600)
+    list_clip(w, 1, 6 * MB)
+    run_time(w, 3600 + 2 * 3600)  # the clip ended 2 h ago
+    assert snap(w, True)["write_rate"]["offline_cameras"] == []
+    run_time(w, 3600 + 3 * 3600 + 1)
+    assert snap(w, True)["write_rate"]["offline_cameras"] == [CAMERA]
+    assert ratrixcam_status.offline_after_s(60) == ratrixcam_status.OFFLINE_AFTER_S
 
 
 def test_before_the_rig_is_measured_no_camera_is_offline(tmp_path: Path):

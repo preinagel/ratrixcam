@@ -128,6 +128,41 @@ def test_a_camera_that_fails_is_released_and_left_out_with_a_warning(tmp_path: P
     assert "WARNING: camera subj003_cam3 not measured alone: delivered 1 frame(s) in its measurement" in out
 
 
+def test_a_rate_under_half_the_requested_one_is_left_out(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """As from a camera reopened within a minute of a stop."""
+    rig = Rig()
+    rates = {0: 2.0, 1: 12.5, 2: 14.99}  # requested: 30, 25 and 30
+
+    def measure(capture: "cv2.VideoCapture", seconds: float) -> "Measured | None":
+        measured = rig.measure(capture, seconds)
+        assert measured is not None
+        return measured._replace(rate=rates[cast(FakeCapture, cast(object, capture)).index])
+
+    calibration = multi.measure_cameras_alone(rig_config(tmp_path, 3), rig.open, measure)
+    assert calibration is not None
+    assert [(e.index, e.rate) for e in calibration.cameras] == [(1, 12.5)]  # exactly half is kept
+    out = capsys.readouterr().out
+    assert (
+        "WARNING: camera subj001_cam1 measured alone at 2.00 fps, under half the 30 requested: left out; its rate is measured at launch instead\n"
+    ) in out
+    assert out.count("under half the") == 2 and out.count("Solo measurement:") == 1
+
+
+def test_a_camera_whose_open_raises_is_left_out_and_the_others_measured(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    rig = Rig()
+
+    def open_capture(index: int) -> "cv2.VideoCapture":
+        if index == 1:
+            raise RuntimeError("the device is gone")
+        return rig.open(index)
+
+    calibration = multi.measure_cameras_alone(rig_config(tmp_path, 3), open_capture, rig.measure)
+    assert calibration is not None
+    assert [e.index for e in calibration.cameras] == [0, 2]
+    assert rig.events == solo_events(0) + solo_events(2)
+    assert "WARNING: camera subj002_cam2 not measured alone: RuntimeError: the device is gone\n" in capsys.readouterr().out
+
+
 def test_no_camera_measured_gives_none(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     rig = Rig(closed=(0, 1))
     assert multi.measure_cameras_alone(rig_config(tmp_path, 2), rig.open, rig.measure) is None
@@ -265,15 +300,18 @@ def test_an_incomplete_launcher_command_line_is_refused(args: list[str], capsys:
     assert refused.value.code == 2 and "usage:" in capsys.readouterr().err
 
 
-def test_a_camera_is_released_when_its_measurement_raises(tmp_path: Path):
+def test_a_camera_is_released_when_its_measurement_raises(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """The exception stays inside the measurement: the supervisor goes on to launch the cameras."""
     rig = Rig()
 
     def fails(_capture: "cv2.VideoCapture", _seconds: float) -> "Measured | None":
         raise RuntimeError("the device is gone")
 
-    with pytest.raises(RuntimeError, match="the device is gone"):
-        _ = multi.measure_cameras_alone(rig_config(tmp_path, 2), rig.open, fails)
-    assert rig.events == ["open 0", "release 0"]
+    assert multi.measure_cameras_alone(rig_config(tmp_path, 2), rig.open, fails) is None
+    assert rig.events == ["open 0", "release 0", "open 1", "release 1"]
+    out = capsys.readouterr().out
+    assert out.count("not measured alone: RuntimeError: the device is gone\n") == 2
+    assert "WARNING: no camera could be measured alone" in out
 
 
 def test_without_an_inventory_nothing_is_measured(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):

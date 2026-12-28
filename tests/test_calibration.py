@@ -396,7 +396,8 @@ def test_only_the_indices_of_the_calibration_are_compared():
     [
         ([on_port(0)], [on_port(0)], True, ""),
         ([on_port(0)], [on_port(0, product=0x6369)], False, "ERROR: camera 1 (index 0): calibrated with"),
-        ([on_port(0)], [], False, "now no camera"),
+        # an empty inventory is a camera report that failed, not a rig without cameras
+        ([on_port(0)], [], True, "WARNING: the camera inventory could not be read"),
         ([on_port(0)], None, True, "WARNING: the camera inventory could not be read"),
         # one camera without ids: the USB report cannot be trusted for the
         # others either, so the mismatch at index 0 is not reported
@@ -419,6 +420,29 @@ def test_the_launcher_refuses_only_a_camera_known_to_be_another(
     out = capsys.readouterr().out
     assert said in out if said else out == ""
     assert ("recalibrate (ratrixcam_calibrate.py) or restore the camera, then launch again" in out) is not goes_on
+
+
+def test_an_entry_beyond_the_config_s_cameras_is_not_checked(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    """The config lost its second camera since the calibration."""
+    pytest.importorskip("ratrixcam_IO")  # needs Tk
+    import ratrixcam_IO
+
+    calibration = calibrated_with(on_port(0), on_port(1))
+    assert calibration_mismatches(calibration, [on_port(0)], n_cameras=1) == []
+    assert len(calibration_mismatches(calibration, [on_port(0)], n_cameras=2)) == 1
+    monkeypatch.setattr(ratrixcam_IO, "read_camera_inventory", lambda: [on_port(0)])
+    assert ratrixcam_IO.calibration_cameras_present(calibration, 1) is True
+    assert capsys.readouterr().out == ""
+
+
+def test_an_empty_inventory_is_a_warning_and_no_refusal(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    pytest.importorskip("ratrixcam_IO")  # needs Tk
+    import ratrixcam_IO
+
+    monkeypatch.setattr(ratrixcam_IO, "read_camera_inventory", lambda: [])
+    assert ratrixcam_IO.calibration_cameras_present(calibrated_with(on_port(0)), 1) is True
+    out = capsys.readouterr().out
+    assert "WARNING: the camera inventory could not be read" in out and "ERROR" not in out
 
 
 def test_the_launcher_keeps_the_calibration_with_the_config_copy(tmp_path: Path):

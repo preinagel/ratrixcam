@@ -45,6 +45,7 @@ import argparse
 import csv
 import filecmp
 import json
+import os
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -228,7 +229,18 @@ def place_sidecars(files: list[Path], folder: Path) -> tuple[int, list[str]]:
         try:
             if not target.exists():
                 folder.mkdir(parents=True, exist_ok=True)
-                _ = shutil.copy2(path, target)
+                # a copy cut short must not carry the file's name: a later pass
+                # would take it for a different version and never replace it
+                partial = target.with_name(target.name + ".part")
+                try:
+                    _ = shutil.copy2(path, partial)
+                    os.replace(partial, target)
+                except OSError:
+                    try:
+                        partial.unlink(missing_ok=True)
+                    except OSError:
+                        pass  # best effort; the copy's own error is reported
+                    raise
                 n_copied += 1
             elif not filecmp.cmp(path, target, shallow=False):
                 differing.append(path.name)

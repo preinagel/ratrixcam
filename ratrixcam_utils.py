@@ -526,15 +526,21 @@ def _camera_identity(usb_name: str | None, vendor: int | None, product: int | No
     return f"{usb_name!r} ({ids})" if usb_name else f"no USB name ({ids})"
 
 
-def calibration_mismatches(calibration: Calibration, inventory: list[CameraInventoryEntry]) -> list[str]:
+def calibration_mismatches(
+    calibration: Calibration, inventory: list[CameraInventoryEntry], n_cameras: int | None = None
+) -> list[str]:
     """One message for each calibration entry whose recorded camera is not the one the
     inventory has at its index now, or whose index has no camera there; [] when all
     match. An entry that records no identity is not checked, nor is a port whose USB
-    camera has no ids in the inventory (the USB report failed): the caller warns."""
+    camera has no ids in the inventory (the USB report failed): the caller warns. With
+    n_cameras, the number of cameras in the config, neither is an entry beyond them: the
+    config no longer has that camera."""
     present = {camera.expected_index: camera for camera in inventory}
     messages: list[str] = []
     for entry in calibration.cameras:
         if not entry.records_identity():
+            continue
+        if n_cameras is not None and entry.index >= n_cameras:
             continue
         camera = present.get(entry.index)
         if camera is not None and usb_ids_unread(camera):

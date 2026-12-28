@@ -398,6 +398,31 @@ def test_dropped_frames_are_written_to_the_next_row_and_said_once_when_the_clip_
         assert f"WARNING: camera subj001_cam1: the capture loop fell behind: {n} frame(s) dropped at the reader's queue in {name}\n" in out
 
 
+@pytest.mark.parametrize("stuck", [False, True])
+def test_the_capture_is_released_only_once_the_reader_has_ended(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], stuck: bool
+):
+    """A reader stuck in a read is still using the capture; the open clip is closed either way."""
+    released: list[OpenableFakeCapture] = []
+
+    def alive(_reader: server.DirectReader) -> bool:
+        return True
+
+    def release(capture: OpenableFakeCapture) -> None:
+        released.append(capture)
+
+    monkeypatch.setattr(OpenableFakeCapture, "release", release)
+    if stuck:
+        monkeypatch.setattr(server.DirectReader, "alive", property(alive))
+    config, writers = run_server(monkeypatch, tmp_path, frames=190)
+    warning = "WARNING: camera subj001_cam1's reader is still inside a read; the capture is not released\n"
+    assert (warning in capsys.readouterr().out) is stuck
+    assert len(released) == (0 if stuck else 1)
+    assert writers
+    manifest = next(Path(config.temp_path).rglob("*_manifest.csv"))
+    assert len(manifest.read_text().splitlines()) == len(writers) + 1  # a row per clip, the last one included
+
+
 def test_a_camera_without_an_entry_is_said_and_measured_instead(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     calibration = Calibration(calibrated="2026-11-19 10:00:00", code_version="x", config_file="cfg.json", cameras=[])
     _, writers = run_server(monkeypatch, tmp_path, frames=190, calibration=calibration)

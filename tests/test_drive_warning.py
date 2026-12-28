@@ -339,12 +339,6 @@ def test_a_full_temp_drive_is_a_hard_stop_at_any_rate(monkeypatch):
     assert io.temp_drive_stop_reason(two_cameras(), 1.0) == "temp drive nearly full: 0.0 MB free, ~0 min of recording left"
 
 
-@pytest.mark.xfail(
-    reason="seconds_until_full divides by the rate, so a rate of 0 raises; the launcher never passes one, "
-    + "since StatusWriter.rate gives None instead",
-    raises=ZeroDivisionError,
-    strict=True,
-)
 def test_a_rate_of_zero_is_not_a_hard_stop(monkeypatch):
     """A drive that nothing is written to does not fill."""
     temp_free(monkeypatch, 10**12)
@@ -391,6 +385,44 @@ def test_the_poll_stops_the_run_once_when_temp_is_nearly_full(tmp_path, monkeypa
     assert len(stops) == 1 and len(closed) == 1
     assert capsys.readouterr().out == ""
     really_close(root)
+
+
+def test_the_window_closes_even_when_the_hard_stop_s_steps_raise(tmp_path, monkeypatch, capsys):
+    """Once the reason is recorded no later poll checks again, so the run must end from this one."""
+    _, root = hidden_root()
+    state, status = recording_state(tmp_path)
+    closed = []
+    really_close = io.close_window
+    monkeypatch.setattr(io, "temp_drive_stop_reason", lambda _c, _r: "temp drive nearly full: the reason")
+
+    def raises(_s, _w):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(io, "stop_requested", raises)
+    monkeypatch.setattr(io, "close_window", closed.append)
+    io.status_update_loop(root, state, status, 60_000)
+    assert closed == [root]
+    assert state.hard_stop_reason == "temp drive nearly full: the reason"
+    assert "WARNING: status poll: RuntimeError: boom\n" in capsys.readouterr().out
+    assert cast(tuple[str, ...], root.tk.call("after", "info")) in ((), "")  # not scheduled again
+    really_close(root)
+
+
+def test_a_status_write_that_raises_does_not_end_the_poll(tmp_path, monkeypatch, capsys):
+    _, root = hidden_root()
+    state, status = recording_state(tmp_path)
+    checked = []
+
+    def fails(**_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(status, "write", fails)
+    monkeypatch.setattr(io, "temp_drive_stop_reason", lambda _c, _r: checked.append(1))
+    io.status_update_loop(root, state, status, 60_000)
+    assert capsys.readouterr().out == "WARNING: status poll: RuntimeError: boom\n"
+    assert checked == [1]  # the hard-stop check still ran
+    assert len(cast(tuple[str, ...], root.tk.call("after", "info"))) == 1  # scheduled again
+    io.close_window(root)
 
 
 def test_a_temp_drive_nearly_full_at_launch_ends_the_main_loop(tmp_path, monkeypatch):

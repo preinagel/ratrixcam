@@ -1091,12 +1091,18 @@ def run(
     # reach this line whenever camera fails to capture a frame (camera presumed offline)
     print(f"Camera server {device_id+1} attempting to shut down nicely")
     reader.stop()
-    capture.release()
+    # the clip first: whatever happens to the capture, it is closed and listed
     if writer_state is not None:
         # on an abort the clip is still released and listed, but not transferred
         aborted = abort_event is not None and abort_event.is_set()
         close_writer(writer_state, file_transfer_processes, manifest, config.save_path, transfer=not aborted)
         warn_of_dropped(writer_state.file_name)
+    if not reader.alive:
+        capture.release()
+    else:
+        # releasing a capture another thread is reading can crash or hang; the
+        # process ends soon and frees it
+        print(f"WARNING: camera {params.name}'s reader is still inside a read; the capture is not released")
 
     file_transfer_processes = release_finished(file_transfer_processes)
     print(
