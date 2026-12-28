@@ -242,6 +242,91 @@ def test_motion_detection_off_leaves_motion_columns_blank(tmp_path, clips):
 
 
 # ---------------------------------------------------------------------------
+# --motion_review on or off
+# ---------------------------------------------------------------------------
+
+OLD_FORM_WARNING = (
+    "WARNING: --no-motion_review is replaced by --motion_review off; "
+    + "the old form will be removed"
+)
+
+
+@pytest.mark.parametrize(
+    "review_args, review, n_warnings",
+    [
+        ([], True, 0),
+        (["--motion_review", "on"], True, 0),
+        (["--motion_review", "off"], False, 0),
+        (["--no-motion_review"], False, 1),
+    ],
+)
+def test_motion_review_on_or_off_decides_the_review_material(
+    tmp_path, clips, review_args, review, n_warnings
+):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    # no motion at the 90th percentile, but one sampled frame at the threshold
+    _ = place_clip(clips["R30_blip"], source_root, "10-00-00")
+    result = run_compress_drive(source_root, dest_root, extra_args=[
+        "--n_threads", "4", "--motion_detection", "--motion_threshold",
+        "0.001", "--motion_percentile", "90", *review_args,
+    ])
+    assert result.returncode == 0, result.stderr
+    run_dir = latest_run_dir(dest_root, "compression_")
+    assert (run_dir / "no_motion_stills").exists() is review
+    assert (run_dir / "motion_review.csv").exists() is review
+    assert saved_settings(dest_root)["motion_review"] is review
+    assert result.stdout.count(OLD_FORM_WARNING) == n_warnings
+
+
+@pytest.mark.parametrize(
+    "review_args, message",
+    [
+        (["--motion_review"], "expected one argument"),
+        (["--motion_review", "maybe"], "'maybe': give on or off"),
+    ],
+)
+def test_motion_review_without_on_or_off_is_refused(
+    tmp_path, review_args, message
+):
+    result = run_compress_drive(tmp_path, tmp_path, extra_args=review_args)
+    assert result.returncode == 2
+    assert "usage:" in result.stderr
+    assert f"argument --motion_review: {message}" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "review_args, n_warnings",
+    [(["--motion_review", "off"], 0), (["--no-motion_review"], 1)],
+)
+def test_motion_review_off_reaches_the_run_through_the_wrapper(
+    tmp_path, clips, review_args, n_warnings
+):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["C30"], source_root, "10-00-00")
+    run_folder = source_root / "ratrixcam_run_metadata" / "ratrixcam_test"
+    place(
+        manifest_path(source_root),
+        run_folder / "manifests" / "subj901_view1_manifest.csv",
+    )
+    _ = (run_folder / "camera_config_test.json").write_text(json.dumps(
+        {"study_label": STUDYNAME, "subject_prefix": "subj", "cameras": []}
+    ))
+    result = subprocess.run(
+        [
+            sys.executable, "process_ratrixcam_output.py", "compress",
+            str(source_root), str(dest_root), *review_args,
+        ],
+        cwd=VIDEOPROC_DIR, input="\n", capture_output=True, text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert saved_settings(dest_root)["motion_review"] is False
+    assert result.stdout.count(OLD_FORM_WARNING) == n_warnings
+
+
+# ---------------------------------------------------------------------------
 # the manifest as the only source of truth
 # ---------------------------------------------------------------------------
 
