@@ -2,8 +2,12 @@
 log, a copy of the camera config, and a shutdown step that gathers the run's loose artifacts
 into one folder on the output drive. Nothing here touches camera capture or process control;
 ratrixcam_IO.py calls into it at launch, at Start Recording, and after the cameras have stopped.
+
+Run by hand, it collects a run whose launcher crashed or was aborted, from what is left in the
+temp folder of its config (GitHub #44): python3 ratrixcam_run_metadata.py -c <config.json> [--yes]
 """
 
+import argparse
 import csv
 import io
 import os
@@ -25,20 +29,21 @@ from ratrixcam_naming import (
     NOTES_FILENAME,
     NOTES_TEMPLATE,
     RUN_METADATA_DIRNAME,
+    STATUS_FILENAME,
     STILLS_DIRNAME,
     VIDEO_EXT,
     camera_name,
     code_version,
     manifest_filename,
     parse_manifest_warning,
-    run_id,
+    run_id as new_run_id,
     run_metadata_dir,
     shorten_path,
     temp_manifests_dir,
     temp_run_metadata_dir,
     terminal_log_filename,
 )
-from ratrixcam_utils import Config, ensure_dir_exists, flush_to_device, not_writable, opens_as_video, stills_dir
+from ratrixcam_utils import Config, ensure_dir_exists, flush_to_device, load_settings, not_writable, opens_as_video, stills_dir
 
 LOG_START_ATTEMPTS = 3
 LOG_START_RETRY_DELAY = 0.5  # seconds
@@ -57,6 +62,13 @@ STOP_SPACE_FACTOR = 11
 SUMMARY_FILENAME = "summary_by_subj_and_view.csv"
 SUMMARY_FIELDS = ["subjID", "view", "start", "end", "file_count"]
 SUMMARY_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+# how the line counting the rows added to the manifests begins; main() looks
+# for it in the terminal log to know that an earlier cleanup (an abort's, or
+# one whose move to the save drive failed) has added them already
+ROWS_ADDED_LINE = "Manifest rows added at cleanup"
+# a status file younger than this many preview intervals means that a recorder
+# is running: it writes the file once per interval
+RUNNING_STATUS_INTERVALS = 3
 
 
 def save_drive_problem(config: Config) -> str | None:
@@ -170,15 +182,23 @@ class RunMetadata:
     and moved whole to the save drive at shutdown."""
 
     def __init__(
-        self, config: Config, config_path: str | Path, started: datetime | None = None, calibration_path: str | Path | None = None
+        self,
+        config: Config,
+        config_path: str | Path,
+        started: datetime | None = None,
+        calibration_path: str | Path | None = None,
+        run_id: str | None = None,
     ):
         """calibration_path, when given, is the cameras' calibration file in use for the run;
-        it is kept with the config copy, since the clips' rates come from it."""
+        it is kept with the config copy, since the clips' rates come from it. run_id, when
+        given, is the id of an earlier launch, whose left-behind temp folder this object then
+        stands for; the start time is read from it unless started is given too. Raises
+        ValueError if it holds no start time."""
         self.config: Config = config
         self.config_path: str | Path = config_path
         self.calibration_path: str | Path | None = calibration_path
-        self.started: datetime = started or datetime.now()
-        self.run_id: str = run_id(self.started)
+        self.started: datetime = started or (datetime.now() if run_id is None else _started_from_run_id(run_id))
+        self.run_id: str = new_run_id(self.started) if run_id is None else run_id
         self.log_path: Path = Path(config.temp_path) / terminal_log_filename(self.run_id)
         self.temp_run_dir: Path = temp_run_metadata_dir(config.temp_path)  # during the run
         self.run_dir: Path = run_metadata_dir(config.save_path, self.run_id)  # after shutdown
@@ -241,7 +261,7 @@ class RunMetadata:
         except OSError as e:
             print(f"WARNING: could not write the provisional config copy to {self.short(self.run_dir)}: {e.strerror or e}")
 
-    def collect_at_shutdown(self, abort: bool = False) -> None:
+    def collect_at_shutdown(self, abort: bool = False, add_manifest_rows: bool = True) -> None:
         """After the cameras have stopped: add to the per-camera manifests every row the
         cameras reported they could not write (read back from this run's terminal log);
         write the per-camera run summary beside the manifests (_write_run_summary);
@@ -259,7 +279,8 @@ class RunMetadata:
         saying why. With abort=True (the user chose Abort) only the manifest rows are added:
         nothing is transferred, gathered or moved, temp stays exactly as the cameras left it
         plus the closed terminal log, and the next launch refuses to start until temp is
-        renamed. A later cleanup tool takes it from there and must not add the rows again."""
+        renamed. main() takes it from there, with add_manifest_rows=False so that the rows
+        are not added again."""
         if self._collected:
             return
         self._collected = True
@@ -269,10 +290,13 @@ class RunMetadata:
         if abort:
             print(f"Run aborted: the cleanup moves nothing; {self.short(temp)} is left as the cameras left it")
             print("Partial copies (.part) of clips may remain on the save drive; a later cleanup replaces them")
-            self._add_unwritten_manifest_rows()
         else:
             print(f"Collecting the run metadata as {RUN_METADATA_DIRNAME}/{self.run_id}")
+        if add_manifest_rows:
             self._add_unwritten_manifest_rows()
+        else:
+            print("Manifest rows were already added by an earlier cleanup; not added again")
+        if not abort:
             self._write_run_summary()
             _, left = self._settle_stranded_clips()
             if self._gather_into_run_folder():
@@ -591,7 +615,7 @@ class RunMetadata:
                 except OSError as e:
                     failed += 1
                     print(f"WARNING: could not add {fields['path']} to {self.short(manifest_path)} at cleanup: {e.strerror or e}")
-        print(f"Manifest rows added at cleanup: {added}" + (f" ({failed} could not be added)" if failed else ""))
+        print(f"{ROWS_ADDED_LINE}: {added}" + (f" ({failed} could not be added)" if failed else ""))
 
     def _write_run_summary(self) -> None:
         """Write SUMMARY_FILENAME beside the manifests: one line per camera of the config,
@@ -622,6 +646,14 @@ class RunMetadata:
             print(f"WARNING: could not write the run summary {self.short(path)}: {_error_text(e)}")
             return
         print(f"Run summary written to {self.short(path)}")
+
+
+def _started_from_run_id(run_id: str) -> datetime:
+    """The launch time in a run id, to the second; ValueError if there is none."""
+    match = re.search(r"_(\d{8}_\d{6})_", run_id)
+    if match is None:
+        raise ValueError(f"no start time in the run id {run_id}")
+    return datetime.strptime(match.group(1), "%Y%m%d_%H%M%S")
 
 
 def _clip_starts(manifest: Path) -> list[str]:
@@ -688,3 +720,73 @@ def _remove_if_empty(folder: Path) -> bool:
             return False
     folder.rmdir()
     return True
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Collect by hand a run that its launcher did not collect: find the run id from the one
+    terminal log left in the config's temp folder, show what will be done, ask unless --yes,
+    and run the launcher's shutdown collection under that id, its output appended to the same
+    log. Refuses while a recorder seems to be running. Returns the exit code: 0 when the run's
+    folder has moved to the save drive or the operator declined, else 1."""
+    parser = argparse.ArgumentParser(description="Collect the metadata and remaining clips of a crashed or aborted ratrixcam run")
+    _ = parser.add_argument("-c", "--config", type=str, required=True, help="the config file the run was launched with")
+    _ = parser.add_argument("--yes", action="store_true", help="collect without asking")
+    args = vars(parser.parse_args(argv))
+    config_path: str = args["config"]  # pyright: ignore[reportAny]  # argparse hands back Any
+    assume_yes: bool = args["yes"]  # pyright: ignore[reportAny]  # argparse hands back Any
+
+    config = load_settings(config_path)
+    if config is None:
+        return 1
+    temp = Path(config.temp_path)
+    logs = sorted(f for f in temp.glob(terminal_log_filename("ratrixcam_*")) if f.is_file())
+    if not logs:
+        print(f"ERROR: no terminal log in {temp}: nothing to collect")
+        return 1
+    if len(logs) > 1:
+        print(f"ERROR: {len(logs)} terminal logs in {temp}:")
+        for log in logs:
+            print(f"  {log.name}")
+        print("rename all but the one to collect and run again")
+        return 1
+    log_path = logs[0]
+    found_id = log_path.name.removeprefix("terminal_").removesuffix(".log")
+
+    status_path = temp / STATUS_FILENAME
+    if status_path.exists():
+        age = time.time() - status_path.stat().st_mtime
+        if age < RUNNING_STATUS_INTERVALS * config.preview_interval:
+            print(f"ERROR: the status file was written {age:.0f} s ago: a recorder seems to be running; stop it first")
+            return 1
+
+    with open(log_path, errors="replace") as f:
+        rows_added = any(ROWS_ADDED_LINE in line for line in f)
+    print(f"Run to collect: {found_id}")
+    print(f"Temp folder: {config.temp_path}")
+    print(f"Save folder: {config.save_path}")
+    if rows_added:
+        print("The terminal log shows that an earlier cleanup added the manifest rows: they will not be added again")
+    else:
+        print("The terminal log shows no earlier cleanup: manifest rows reported as unwritten will be added")
+    if not assume_yes:
+        try:
+            answer = input("Collect this run now? [y/N] ")
+        except EOFError:  # no terminal to answer from
+            answer = ""
+        if answer.strip() not in ("y", "Y"):
+            print("Nothing done")
+            return 0
+
+    try:
+        run = RunMetadata(config, config_path, run_id=found_id)
+    except ValueError as e:
+        print(f"ERROR: {log_path.name} is not named like a run's terminal log: {e}")
+        return 1
+    if not run.start_terminal_log():
+        return 1
+    run.collect_at_shutdown(add_manifest_rows=not rows_added)
+    return 0 if run.run_dir.is_dir() and not run.temp_run_dir.exists() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

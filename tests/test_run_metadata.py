@@ -4,11 +4,13 @@ deletion of ratrixcam_run_metadata folders) driven through the CLIs."""
 
 import csv
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import textwrap
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple, cast
@@ -25,7 +27,7 @@ from ratrixcam_naming import NOTES_FILENAME, RUN_METADATA_DIRNAME, STILLS_DIRNAM
 import ratrixcam_run_metadata  # noqa: E402
 from ratrixcam_naming import STATUS_FILENAME  # noqa: E402
 import ratrixcam_server  # noqa: E402
-from ratrixcam_run_metadata import STOP_SPACE_FACTOR, RunMetadata, save_drive_problem  # noqa: E402
+from ratrixcam_run_metadata import STOP_SPACE_FACTOR, RunMetadata, main, save_drive_problem  # noqa: E402
 from ratrixcam_utils import BLANK_IMAGE, CameraConfig, Config, not_writable, place_offline_stills, stills_dir, temp_is_clear  # noqa: E402
 
 
@@ -886,3 +888,120 @@ def test_a_superseded_temp_copy_counts_as_not_transferred_and_travels_with_its_f
     assert "Clips found in temp: 1; 0 transferred\n1 clip(s) not transferred stay in the run metadata folder\n" in out
     assert f"{CLIP} transferred" not in out
     assert (run.run_dir / "Test_subj001_cam1" / "subj001_cam1_20260102_03-04-05_superseded.mp4").exists()
+
+
+# ------------------------------------------------- collecting a run by hand (GitHub #44)
+
+def test_a_crashed_run_is_collected_by_hand_under_its_own_id(tmp_path, capsys):
+    run, temp = start_run_with_a_still(tmp_path)
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 0
+
+    assert [p.name for p in run.run_dir.parent.iterdir()] == [run.run_id]
+    assert (run.run_dir / STILLS_DIRNAME / "cam_cam1_status.png").read_bytes() == b"png"
+    assert (run.run_dir / "Screenshot.png").exists()
+    assert (run.run_dir / run.log_path.name).read_text().startswith("fake terminal log\n")
+    assert not temp.exists()
+    status = read_status(run.run_dir / STATUS_FILENAME)
+    assert status["run"]["run_id"] == run.run_id
+    assert str(status["run"]["started"]) == f"{run.started:%Y-%m-%d %H:%M:%S}.000"  # read from the id
+    out = capsys.readouterr().out
+    assert f"Run to collect: {run.run_id}\n" in out
+    assert "Manifest rows added at cleanup: 0" in out
+
+
+def test_the_by_hand_collection_is_appended_to_the_runs_terminal_log(tmp_path):
+    """The command itself, in a subprocess: under pytest's capture, print does not go through
+    the file descriptors that the terminal log copies."""
+    run, temp = start_run_with_a_still(tmp_path)
+
+    result = subprocess.run(
+        [sys.executable, str(REPO / "ratrixcam_run_metadata.py"), "-c", str(run.config_path), "--yes"],
+        capture_output=True, text=True, timeout=60,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not temp.exists()
+    log = (run.run_dir / run.log_path.name).read_text()
+    assert log.startswith(f"fake terminal log\nratrixcam run {run.run_id} -- code version ")
+    assert f"ratrixcam_run_metadata.py -c {run.config_path} --yes  (working folder " in log
+    assert f"Collecting the run metadata as {RUN_METADATA_DIRNAME}/{run.run_id}\n" in log
+    assert f"Run metadata folder moved to <save>/{RUN_METADATA_DIRNAME}/{run.run_id}\n" in log
+
+
+def test_by_hand_without_a_terminal_log_there_is_nothing_to_collect(tmp_path, capsys):
+    run, temp = start_run_with_a_still(tmp_path)
+    run.log_path.unlink()
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 1
+
+    assert f"ERROR: no terminal log in {temp}: nothing to collect" in capsys.readouterr().out
+    assert (temp / "Screenshot.png").exists()
+
+
+def test_by_hand_two_terminal_logs_are_refused_by_name(tmp_path, capsys):
+    run, temp = start_run_with_a_still(tmp_path)
+    other = temp / "terminal_ratrixcam_20260102_030405_0123abcd.log"
+    _ = other.write_text("another run's log\n")
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 1
+
+    out = capsys.readouterr().out
+    assert "ERROR: 2 terminal logs in " in out
+    assert run.log_path.name in out and other.name in out
+    assert "rename all but the one to collect and run again" in out
+    assert run.log_path.exists() and other.exists() and (temp / "Screenshot.png").exists()
+
+
+def make_status_old(temp: Path) -> None:
+    """Set the status file's time back an hour, as when the recorder is long gone."""
+    an_hour_ago = time.time() - 3600
+    os.utime(temp / STATUS_FILENAME, (an_hour_ago, an_hour_ago))
+
+
+def test_by_hand_a_fresh_status_file_blocks_and_an_old_one_does_not(tmp_path, capsys):
+    run, temp = start_run_with_a_still(tmp_path)
+    run.status.write(cameras_alive=True, force=True)
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 1
+
+    assert re.search(r"ERROR: the status file was written \d+ s ago: a recorder seems to be running; stop it first", capsys.readouterr().out)
+    assert (temp / "Screenshot.png").exists() and run.log_path.read_text() == "fake terminal log\n"
+
+    make_status_old(temp)
+    assert main(["-c", str(run.config_path), "--yes"]) == 0
+    assert not temp.exists()
+
+
+def test_by_hand_the_manifest_rows_an_earlier_cleanup_added_are_not_added_again(tmp_path, capsys):
+    """An abort's cleanup adds the rows and leaves temp; so does a normal cleanup whose move
+    to the save drive failed. Either leaves its count line in the terminal log."""
+    run, temp = start_run_with_a_still(tmp_path)
+    warning = manifest_warning("subj001_cam1_manifest.csv", f"{DAY}/b.mp4", "001", "cam1", "2026-01-02 03:05:05.000", 25)
+    _ = run.log_path.write_text(warning + "\n")
+    run.collect_at_shutdown(abort=True)  # adds the row
+    count_line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("Manifest rows added at cleanup"))
+    _ = run.log_path.write_text(f"{warning}\n{count_line}\n")  # as the terminal log keeps it
+    make_status_old(temp)
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 0
+
+    with open(manifests_dir(run.config.save_path, run.run_id) / "subj001_cam1_manifest.csv", newline="") as f:
+        assert [row["path"] for row in csv.DictReader(f)] == [f"{DAY}/b.mp4"]
+    out = capsys.readouterr().out
+    assert "an earlier cleanup added the manifest rows: they will not be added again" in out
+    assert "Manifest rows were already added by an earlier cleanup; not added again" in out
+    assert "Manifest rows added at cleanup" not in out
+    assert not temp.exists()
+
+
+def test_by_hand_anything_but_yes_does_nothing(tmp_path, monkeypatch, capsys):
+    run, temp = start_run_with_a_still(tmp_path)
+    before = sorted(temp.rglob("*"))
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+
+    assert main(["-c", str(run.config_path)]) == 0
+
+    assert capsys.readouterr().out.endswith("Nothing done\n")
+    assert sorted(temp.rglob("*")) == before
+    assert run.log_path.read_text() == "fake terminal log\n"
