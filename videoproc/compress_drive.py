@@ -995,6 +995,31 @@ def overlay_strip_value(text: str) -> float:
     return value
 
 
+def on_or_off(text: str) -> bool:
+    """The value of an option that takes the word on or off."""
+    if text not in ("on", "off"):
+        raise argparse.ArgumentTypeError(f"{text!r}: give on or off")
+    return text == "on"
+
+
+class OldMotionReviewOff(argparse.Action):
+    """--no-motion_review: a warning, and the same result as --motion_review off."""
+
+    # typing.override needs Python 3.12
+    def __call__(  # pyright: ignore[reportImplicitOverride]
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        print(
+            "WARNING: --no-motion_review is replaced by --motion_review off; "
+            + "the old form will be removed"
+        )
+        setattr(namespace, self.dest, False)
+
+
 def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
     """The options that control how each clip is processed, shared with the ratrixcam wrapper
     (process_ratrixcam_output.py); the source, destination and manifest arguments are the
@@ -1038,12 +1063,22 @@ def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
     )
     _ = parser.add_argument(
         "--motion_review",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="with --motion_detection: save the highest-scoring frame of every no-motion clip as a still "
-        + "in the run's no_motion_stills/ folder, and list the no-motion clips in which at least one sampled "
-        + "frame reaches --motion_threshold in motion_review.csv. --no-motion_review: no stills and no "
+        default="on",
+        type=on_or_off,
+        metavar="{on,off}",
+        help="with --motion_detection: on saves the highest-scoring frame of every no-motion clip as a still "
+        + "in the run's no_motion_stills/ folder, and lists the no-motion clips in which at least one sampled "
+        + "frame reaches --motion_threshold in motion_review.csv; off: no stills and no "
         + "motion_review.csv. The motion time series is kept for every scored clip either way",
+    )
+    # the older form of --motion_review off, accepted but not in the help
+    _ = parser.add_argument(
+        "--no-motion_review",
+        dest="motion_review",
+        action=OldMotionReviewOff,
+        nargs=0,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     _ = parser.add_argument(
         "--n_threads",
