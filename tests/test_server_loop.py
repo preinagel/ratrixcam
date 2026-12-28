@@ -83,16 +83,16 @@ class FakeClock:
 
 def run_server(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, frames: int, calibration: Calibration | None = None,
-    silences: dict[int, float] | None = None, give_up: float = 1.0,
+    silences: dict[int, float] | None = None, give_up: float = 1.0, time_slice: int = 1,
 ):
     """Run one camera server over a fake camera that delivers this many frames at 50 fps
-    (the 3-s warm-up takes the first 150), with 1-s clips, optionally silent for a while
+    (the 3-s warm-up takes the first 150), with 1-s clips unless told otherwise, optionally silent for a while
     after given frames; the config and the writers it opened. The end of the frames looks
     like a freeze to the server, so the give-up is short unless a test needs a longer one,
     and the last clip of every run is filled to its boundary. The server and the camera share
     a fake clock until the capture loop has ended."""
     config, _ = make_config(tmp_path)
-    config = config.model_copy(update={"time_slice": 1})
+    config = config.model_copy(update={"time_slice": time_slice})
     FakeWriter.opened = []
     clock = FakeClock()
     monkeypatch.setattr(server, "time", clock)
@@ -231,6 +231,84 @@ def test_single_losses_are_not_filled_and_the_clip_stays_short(monkeypatch: pyte
     assert all(r["kind"] == "frame" for r in first)
     assert 46 <= len(first) <= 49
     assert f"delivered {len(first)} frames in 1.0 s" in capsys.readouterr().out
+
+
+# ------------------------------------------------- stalls made of several holes
+
+def feed_hole(episodes: server.StallEpisodes, start: float, seconds: int) -> list[str]:
+    """Record a hole at 30 fps as the loop does, a call per second of silence; the lines
+    it gave."""
+    lines = [episodes.fillers(30, start + s) for s in range(1, seconds + 1)]
+    return [line for line in lines if line is not None]
+
+
+def test_a_stall_of_short_holes_opens_one_episode_and_closes_it_once():
+    episodes = server.StallEpisodes("cam", 30.0)
+    base = FakeClock.EPOCH
+    assert feed_hole(episodes, base, 2) == []  # 60 fillers
+    started = datetime.fromtimestamp(base).strftime("%H:%M:%S")
+    # the second hole crosses the 90 fillers that 30 s allow at 30 fps
+    assert feed_hole(episodes, base + 6, 2) == [
+        f"Cam_server: camera cam is losing frames: 120 lost in the last 30 s in 2 holes (stall episode started at {started})"
+    ]
+    assert feed_hole(episodes, base + 12, 2) == []
+    assert feed_hole(episodes, base + 18, 2) == []
+    assert episodes.tick(base + 49.9) is None
+    assert episodes.tick(base + 50.1) == "Cam_server: camera cam stall episode over: 240 frames lost over 20.0 s in 4 holes"
+    assert episodes.tick(base + 60) is None
+    # the next stall is an episode of its own, counted from nothing
+    assert feed_hole(episodes, base + 100, 2) == []
+    assert len(feed_hole(episodes, base + 106, 2)) == 1
+
+
+def test_holes_with_a_single_frame_between_them_are_counted_apart():
+    # one frame every 2.25 s: 67.5 intervals, so 67 fillers after each frame
+    episodes = server.StallEpisodes("cam", 30.0)
+    base = FakeClock.EPOCH
+    for k in range(4):
+        _ = episodes.fillers(67, base + k * 2.25 + 67 / 30)
+    closing = episodes.tick(base + 60)
+    assert closing is not None and "268 frames lost" in closing and closing.endswith("in 4 holes")
+
+
+def test_single_lost_frames_never_open_an_episode():
+    episodes = server.StallEpisodes("cam", 30.0)
+    for k in range(200):
+        at = FakeClock.EPOCH + 3 * k
+        assert episodes.fillers(1, at) is None
+        assert episodes.fillers(0, at + 1) is None
+        assert episodes.tick(at + 2) is None
+
+
+def test_one_long_hole_opens_an_episode_too():
+    # past 3 s the loop also prints its line for the hole itself: both the
+    # per-hole line and the episode line then appear on the terminal
+    episodes = server.StallEpisodes("cam", 30.0)
+    lines = feed_hole(episodes, FakeClock.EPOCH, 4)
+    assert len(lines) == 1 and "120 lost in the last 30 s in 1 holes" in lines[0]
+    closing = episodes.tick(FakeClock.EPOCH + 40)
+    assert closing is not None and closing.endswith("120 frames lost over 4.0 s in 1 holes")
+
+
+def test_the_loop_reports_a_stall_of_short_holes_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    # three holes of 60 frames, 150 being the limit at 50 fps, then more than
+    # 30 s of steady frames, all in one clip
+    _ = run_server(
+        monkeypatch, tmp_path, frames=1750, silences={160: 1.2, 170: 1.2, 180: 1.2}, give_up=2.0, time_slice=60, calibration=CALIBRATED
+    )
+    out = capsys.readouterr().out
+    assert out.count("Cam_server: camera subj001_cam1 is losing frames: ") == 1
+    assert out.count("lost in the last 30 s in 3 holes (stall episode started at ") == 1
+    assert out.count("stall episode over: ") == 1
+    assert "Cam_server: camera subj001_cam1 stall episode over: 180 frames lost over 4.0 s in 3 holes\n" in out
+    assert out.index("is losing frames") < out.index("stall episode over")
+    assert "has delivered no frame for" not in out  # each hole is too short for its own line
+
+
+def test_the_loop_says_nothing_of_one_short_silence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    _ = run_server(monkeypatch, tmp_path, frames=1750, silences={160: 1.2}, give_up=2.0, time_slice=60, calibration=CALIBRATED)
+    out = capsys.readouterr().out
+    assert "is losing frames" not in out and "stall episode" not in out
 
 
 # ------------------------------------------------- the still frame's mean luminance

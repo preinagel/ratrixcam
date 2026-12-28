@@ -6,6 +6,7 @@ import signal
 import statistics
 import time
 import math
+from collections import deque
 from datetime import datetime
 from multiprocessing import Process
 from multiprocessing.synchronize import Event
@@ -264,6 +265,14 @@ GIVE_UP_SECONDS = 15.0  # a camera that delivers no frame for this long is presu
                         # the supervisor relaunches it. A display wake freezes delivery to every server for
                         # about 5 s and then resumes; the limit is measured by the clock, not in reads
 SILENT_SAID_AFTER = 3.0  # seconds without a frame before the silence is said, once, and its end after it
+# A stall made of holes each shorter than SILENT_SAID_AFTER is reported by
+# episode: the fillers written within this sliding window, in seconds, are
+# summed, and the episode is over when none was written for as long.
+STALL_WINDOW_S = 30.0
+# An episode is declared when the fillers within the window exceed this
+# fraction of the frames the window should hold at the camera's rate: 3 s of
+# frames in 30 s, so that single lost frames say nothing.
+STALL_WINDOW_FRACTION = 0.1
 DUPLICATE_FILLERS = 1  # the first missing slots of a hole are duplicates of the previous frame, the rest blank
 EMPTY_READ_PAUSE = 0.1  # a read that came back empty at once is followed by this pause: a dead capture answers
                         # at once and would otherwise spin until the give-up
@@ -349,6 +358,78 @@ class RateWatch:
         if self.over_clips:
             parts.append(f"{self.over_clips} clip(s) over")
         return ", ".join(parts)
+
+
+class StallEpisodes:
+    """Reports a stall made of several holes once when it opens and once when it is over,
+    from the fillers the loop writes, one per lost slot. An episode opens when the fillers
+    within the last window_s exceed fraction of the frames the window should hold at fps,
+    and is over when none was written for window_s. It keeps no clock: the loop passes the
+    times in and prints the lines it gets back."""
+
+    def __init__(self, name: str, fps: float, window_s: float = STALL_WINDOW_S, fraction: float = STALL_WINDOW_FRACTION):
+        self.name: str = name
+        self.interval: float = 1 / fps
+        self.window_s: float = window_s
+        self.limit: float = fraction * fps * window_s  # fillers in the window beyond which an episode opens
+        self.recent: deque[tuple[float, int]] = deque()  # the calls within the window: time of the last filler, fillers
+        self.open: bool = False
+        self.started: float = 0.0  # the open episode: the slot of its first filler
+        self.last: float = 0.0  # the slot of its last filler
+        self.total: int = 0  # its fillers
+        self.holes: int = 0  # its holes
+
+    def _first_slot(self, n: int, at: float) -> float:
+        """The slot of the first of n consecutive fillers, the last of which is at `at`."""
+        return at - (n - 1) * self.interval
+
+    def _new_hole(self, previous: float, n: int, at: float) -> bool:
+        """Whether n fillers up to `at` start a hole of their own, the filler before them
+        being at `previous`."""
+        # Within a hole the slots follow each other by one interval, however
+        # many calls wrote them; one frame arriving between two holes puts
+        # at least one and a half intervals between their fillers, the count
+        # of a hole's fillers being rounded to the frame that ends it.
+        return self._first_slot(n, at) - previous > 1.25 * self.interval
+
+    def fillers(self, n: int, at: float) -> str | None:
+        """Record n fillers, the last for the slot at `at`; the line that opens an episode,
+        or None."""
+        if n <= 0:
+            return None
+        if self.open:
+            self.holes += self._new_hole(self.last, n, at)
+            self.total += n
+            self.last = at
+            return None
+        self.recent.append((at, n))
+        while self.recent[0][0] <= at - self.window_s:
+            _ = self.recent.popleft()
+        lost = sum(count for _, count in self.recent)
+        if lost <= self.limit:
+            return None
+        calls = list(self.recent)
+        self.open = True
+        self.started = self._first_slot(calls[0][1], calls[0][0])
+        self.last = at
+        self.total = lost
+        self.holes = 1 + sum(self._new_hole(before[0], call[1], call[0]) for before, call in zip(calls, calls[1:]))
+        self.recent.clear()
+        return (
+            f"Cam_server: camera {self.name} is losing frames: {lost} lost in the last {self.window_s:.0f} s in {self.holes} holes "
+            + f"(stall episode started at {datetime.fromtimestamp(self.started).strftime('%H:%M:%S')})"
+        )
+
+    def tick(self, now: float) -> str | None:
+        """The line that closes the open episode once window_s passed without a filler, or
+        None."""
+        if not self.open or now - self.last < self.window_s:
+            return None
+        self.open = False
+        return (
+            f"Cam_server: camera {self.name} stall episode over: {self.total} frames lost "
+            + f"over {self.last - self.started:.1f} s in {self.holes} holes"
+        )
 
 
 class Measured(NamedTuple):
@@ -699,6 +780,7 @@ def run(
         print(f"Cam_server: camera {params.name} records at {rate.fps:.2f} fps, measured at launch")
     params = params.model_copy(update={"fps": fps, "width": measured.width, "height": measured.height})
     rate_watch = RateWatch(params.name, rate, rig_settled_at(time.time(), device_id, len(config.cameras), config.time_slice))
+    episodes = StallEpisodes(params.name, rate.fps)
 
     # Two counts. Frames that ARRIVED pace the still and are what the watch compares with the
     # camera's rate. Frames WRITTEN, arrived and fillers, are the burned-in label and the
@@ -738,6 +820,9 @@ def run(
             written_frames += 1
             hole_fillers += 1
             in_hole = True
+        message = episodes.fillers(n, slot_time)
+        if message is not None:
+            print(message)
 
     def close_clip_at_boundary() -> None:
         """The clock has passed the open clip's slice: fill its hole, if any, with the slots
@@ -774,6 +859,9 @@ def run(
             if not silent_said and now - last_arrived > SILENT_SAID_AFTER:
                 print(f"Cam_server: camera {params.name} has delivered no frame for {now - last_arrived:.0f} s")
                 silent_said = True
+            message = episodes.tick(now)
+            if message is not None:
+                print(message)
             if writer_state is not None:
                 if now - start > config.time_slice:
                     close_clip_at_boundary()
@@ -792,6 +880,9 @@ def run(
         if silent_said:
             print(f"Cam_server: camera {params.name} delivers frames again after {now - last_arrived:.1f} s")
             silent_said = False
+        message = episodes.tick(now)
+        if message is not None:
+            print(message)
         if writer_state is not None and now - start > config.time_slice:
             close_clip_at_boundary()
         if writer_state is None:
