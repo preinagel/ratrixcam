@@ -51,6 +51,9 @@ class State:
         self.viewer: subprocess.Popen[bytes] | None = None  # the viewer's server, gui/serve.py, for the run
         # why the run stopped itself (temp drive nearly full); None otherwise
         self.hard_stop_reason: str | None = None
+        self.low_temp_readings: int = 0  # consecutive polls that found the temp drive nearly full
+        # closes the Replace SSD dialog as its Abort Run button does; None while no dialog is up
+        self.abort_replace_dialog: Callable[[], None] | None = None
 
 
 def cameras_are_distinct(config: Config) -> bool:
@@ -121,6 +124,36 @@ def time_left_text(seconds: float) -> str:
 # (time_slice) of recording left at the current write rate: the cameras cannot
 # go on once it is full, and the clips being written need room to be closed.
 TEMP_STOP_CLIP_LENGTHS = 3
+# The run is stopped only when this many polls in a row found the temp drive
+# nearly full, so that one odd free-space reading does not end a run.
+TEMP_STOP_CONSECUTIVE_READINGS = 3
+
+
+def size_text(size: float) -> str:
+    """A number of bytes as 'N.N GB', or 'N.N MB' under one GB."""
+    return f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
+
+
+def temp_drive_large_enough(config: Config) -> bool:
+    """The check before the launch: False, with a message, if the temp drive has less than
+    TEMP_STOP_CLIP_LENGTHS clip lengths of recording left at the assumed rate for this rig's
+    camera count, where the run would be stopped soon after its start. A drive that cannot
+    be queried gives a warning and no refusal."""
+    try:
+        free = shutil.disk_usage(config.temp_path).free
+    except OSError as e:
+        print(f"WARNING: temp drive could not be queried, its free space is not checked: {e.strerror or e}")
+        return True
+    rate = write_rate(len(config.cameras))
+    needed = TEMP_STOP_CLIP_LENGTHS * config.time_slice * rate
+    if free >= needed:
+        return True
+    print(
+        f"ERROR: temp drive too small for this rig: {size_text(free)} free on {config.temp_path}, "
+        + f"about {seconds_until_full(free, rate) / 60:.0f} min of recording at the assumed rate; "
+        + f"at least {size_text(needed)} is needed for {TEMP_STOP_CLIP_LENGTHS} clip lengths of {config.time_slice} s"
+    )
+    return False
 
 
 def temp_drive_stop_reason(config: Config, rate: float | None) -> str | None:
@@ -135,17 +168,19 @@ def temp_drive_stop_reason(config: Config, rate: float | None) -> str | None:
     seconds = seconds_until_full(free, rate if rate is not None and rate > 0 else write_rate(len(config.cameras)))
     if seconds >= TEMP_STOP_CLIP_LENGTHS * config.time_slice:
         return None
-    room = f"{free / 1e9:.1f} GB" if free >= 1e9 else f"{free / 1e6:.1f} MB"
-    return f"temp drive nearly full: {room} free, {time_left_text(seconds)} of recording left"
+    return f"temp drive nearly full: {size_text(free)} free, {time_left_text(seconds)} of recording left"
 
 
 def status_update_loop(window: tk.Tk, state: State, status: StatusWriter, interval_ms: int) -> None:
     """Every preview_interval: write the status file the viewer reads, with the drive checks
     and the one-line terminal notices of the save drive's transitions that come with it. A
-    temp drive that is nearly full stops the run from here: the window is closed, which ends
-    the main loop, and the poll is not scheduled again. An error in either part is a WARNING,
-    and the poll goes on."""
-    window_closed = False
+    temp drive found nearly full TEMP_STOP_CONSECUTIVE_READINGS times in a row stops the run
+    from here: the window is closed, which ends the main loop, and the poll is not scheduled
+    again. The poll also runs while the Replace SSD dialog is up, since the dialog's wait
+    services this window's timers; the dialog is then closed as by its Abort Run button, and
+    the stop it was holding up closes the window. An error in either part is a WARNING, and
+    the poll goes on."""
+    run_stopped = False
     try:
         cameras_alive = state.camera_process is not None and state.camera_process.is_alive()
         try:
@@ -153,11 +188,14 @@ def status_update_loop(window: tk.Tk, state: State, status: StatusWriter, interv
         except Exception as e:
             print(f"WARNING: status poll: {type(e).__name__}: {e}")
         try:
-            if cameras_alive and not state.stopping and state.hard_stop_reason is None and state.config is not None:
+            abort_dialog = state.abort_replace_dialog
+            may_stop = not state.stopping or abort_dialog is not None
+            if cameras_alive and may_stop and state.hard_stop_reason is None and state.config is not None:
                 reason = temp_drive_stop_reason(state.config, status.rate)
-                if reason is not None:
+                state.low_temp_readings = state.low_temp_readings + 1 if reason is not None else 0
+                if reason is not None and state.low_temp_readings >= TEMP_STOP_CONSECUTIVE_READINGS:
                     state.hard_stop_reason = reason
-                    window_closed = True  # the run ends here, whatever the steps below do
+                    run_stopped = True  # the run ends here, whatever the steps below do
                     try:
                         print(STOP_BANNER)
                         print(f"ERROR: {reason}: stopping the run")
@@ -168,16 +206,22 @@ def status_update_loop(window: tk.Tk, state: State, status: StatusWriter, interv
                             message="Temp drive nearly full: the run is being stopped",
                             force=True,
                         )
-                        # no window, so no Replace SSD dialog: a full temp drive
-                        # cannot wait for a human, and a failed save drive check
-                        # aborts the run
-                        _ = stop_requested(state, None)
+                        if abort_dialog is None:
+                            # no window, so no Replace SSD dialog: a full temp drive
+                            # cannot wait for a human, and a failed save drive check
+                            # aborts the run
+                            _ = stop_requested(state, None)
                     finally:
-                        close_window(window)
+                        if abort_dialog is None:
+                            close_window(window)
+                        else:
+                            # stop_requested, waiting for the dialog, takes this as
+                            # Abort Run; its caller then closes the window
+                            abort_dialog()
         except Exception as e:
             print(f"WARNING: status poll: {type(e).__name__}: {e}")
     finally:
-        if not window_closed:
+        if not run_stopped:
             try:
                 _ = window.after(interval_ms, status_update_loop, window, state, status, interval_ms)
             except tk.TclError:
@@ -272,7 +316,8 @@ def stop_requested(state: State, window: tk.Tk | None) -> bool:
     window's close box (window given: the Replace SSD dialog can be shown), Ctrl-C and
     SIGTERM (no window: no dialog). The save drive is checked; a drive that passes means
     the shutdown proceeds. One that fails means the dialog, where given, decides between
-    SSD Ready, Abort Run and Continue Run; without a dialog the run is aborted. Returns
+    SSD Ready, Abort Run and Continue Run, or the status poll aborts the run through it when
+    the temp drive is nearly full; without a dialog the run is aborted. Returns
     True when the shutdown is to proceed, with state.abort saying how, False when the
     operator chose to go on recording. A second request from the window while one is being
     handled is ignored (the dialog's grab does not stop the close box); a signal arriving
@@ -300,12 +345,15 @@ def stop_requested(state: State, window: tk.Tk | None) -> bool:
         # SSD Ready re-runs the check inside the dialog, never the cached result; the
         # dialog returns 'ready' only once a check has passed
         rate = state.run_metadata.status.rate if state.run_metadata is not None else None
-        choice = replace_ssd_dialog(window, problem, lambda: save_drive_problem(config), config, rate)
+        choice = replace_ssd_dialog(window, problem, lambda: save_drive_problem(config), config, rate, state)
         if choice == "continue":
             print("Continue Run chosen: recording goes on")
             return False
         if choice == "abort":
-            print("Abort Run chosen: the run ends; the cleanup will move nothing")
+            if state.hard_stop_reason is not None:  # the status poll closed the dialog, not the operator
+                print("Temp drive nearly full while the Replace SSD dialog is up: aborting the run; the cleanup will move nothing")
+            else:
+                print("Abort Run chosen: the run ends; the cleanup will move nothing")
             state.abort = True
             return True
         print("Stop requested, save drive check passed: shutting down")
@@ -337,16 +385,22 @@ def replace_ssd_text(problem: str, config: Config, rate: float | None = None) ->
 
 
 def replace_ssd_dialog(
-    window: tk.Tk, problem: str, check: Callable[[], str | None], config: Config, rate: float | None = None
+    window: tk.Tk,
+    problem: str,
+    check: Callable[[], str | None],
+    config: Config,
+    rate: float | None = None,
+    state: State | None = None,
 ) -> str:
     """Block on a small window telling the operator what is wrong with the save drive, with
     three buttons; returns 'ready' once a check has passed, else 'abort' or 'continue'. SSD
     Ready runs the check again from inside the window: the buttons go dead, "Checking the
     drive..." shows for a moment, and on failure the window stays where it is with the new
     result and a count of the checks made, so a press is never mistaken for nothing. No
-    timeout: the window stays until a button is pressed. Its close box counts as Continue
-    Run, the choice that changes nothing. A message box cannot carry three custom buttons,
-    hence a Toplevel."""
+    timeout: the window stays until a button is pressed, or, with a state given, until the
+    status poll calls state.abort_replace_dialog, which counts as Abort Run. Its close box
+    counts as Continue Run, the choice that changes nothing. A message box cannot carry
+    three custom buttons, hence a Toplevel."""
     dialog = tk.Toplevel(window)
     dialog.title("Replace SSD")
     dialog.transient(window)
@@ -374,6 +428,8 @@ def replace_ssd_dialog(
         dialog.protocol("WM_DELETE_WINDOW", lambda: None)  # inert while the check runs: the update below services the close box too
         _ = status.config(text="Checking the drive...")
         dialog.update()
+        if not dialog.winfo_exists():  # the update ran the status poll, which aborted the run
+            return
         time.sleep(CHECK_PAUSE)
         found = check()
         if found is None:
@@ -394,7 +450,13 @@ def replace_ssd_dialog(
     # KNOWN: taken before the window is mapped. Fine on macOS, the only target; X11 would
     # want wait_visibility() first, which the tests' withdrawn windows could never satisfy
     dialog.grab_set()
-    window.wait_window(dialog)
+    if state is not None:
+        state.abort_replace_dialog = lambda: choose("abort")
+    try:
+        window.wait_window(dialog)  # an event loop of its own: the window's timers, the status poll among them, go on
+    finally:
+        if state is not None:
+            state.abort_replace_dialog = None
     return choice["value"]
 
 
@@ -696,6 +758,8 @@ def main():
         return
     if not ensure_dir_exists(config.temp_path):
         print("ERROR: temp folder unavailable")
+        sys.exit(1)
+    if not temp_drive_large_enough(config):  # after the folder is made: a missing one cannot be queried
         sys.exit(1)
 
     # from here on, everything printed by this process and the camera processes it spawns

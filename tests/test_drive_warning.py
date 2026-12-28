@@ -363,6 +363,7 @@ def test_the_poll_stops_the_run_once_when_temp_is_nearly_full(tmp_path, monkeypa
 
     _, root = hidden_root()
     state, status = recording_state(tmp_path)
+    state.low_temp_readings = io.TEMP_STOP_CONSECUTIVE_READINGS - 1  # this poll's reading is the last of the row
     stops, closed = [], []
     really_close = io.close_window
     monkeypatch.setattr(io, "temp_drive_stop_reason", lambda _c, _r: "temp drive nearly full: the reason")
@@ -391,6 +392,7 @@ def test_the_window_closes_even_when_the_hard_stop_s_steps_raise(tmp_path, monke
     """Once the reason is recorded no later poll checks again, so the run must end from this one."""
     _, root = hidden_root()
     state, status = recording_state(tmp_path)
+    state.low_temp_readings = io.TEMP_STOP_CONSECUTIVE_READINGS - 1  # this poll's reading is the last of the row
     closed = []
     really_close = io.close_window
     monkeypatch.setattr(io, "temp_drive_stop_reason", lambda _c, _r: "temp drive nearly full: the reason")
@@ -444,6 +446,166 @@ def test_a_temp_drive_nearly_full_at_launch_ends_the_main_loop(tmp_path, monkeyp
     window.mainloop()
     assert not timed_out
     assert state.hard_stop_reason is not None and state.abort is False
+
+
+def test_the_poll_stops_the_run_only_at_the_third_low_reading_in_a_row(tmp_path, monkeypatch, capsys):
+    _, root = hidden_root()
+    state, status = recording_state(tmp_path)
+    stops, closed = [], []
+    really_close = io.close_window
+    low = "temp drive nearly full: the reason"
+    readings = iter([low, low, None, low, low, low])
+    monkeypatch.setattr(io, "temp_drive_stop_reason", lambda _c, _r: next(readings))
+    monkeypatch.setattr(io, "stop_requested", lambda s, w: (stops.append((s, w)), True)[1])
+    monkeypatch.setattr(io, "close_window", closed.append)
+    assert io.TEMP_STOP_CONSECUTIVE_READINGS == 3
+    counts = []
+    for _ in range(5):
+        io.status_update_loop(root, state, status, 60_000)
+        counts.append(state.low_temp_readings)
+    assert counts == [1, 2, 0, 1, 2]
+    assert stops == [] and closed == [] and state.hard_stop_reason is None
+    assert capsys.readouterr().out == ""
+    io.status_update_loop(root, state, status, 60_000)
+    assert stops == [(state, None)] and closed == [root]
+    assert state.hard_stop_reason == low
+    assert f"{io.STOP_BANNER}\nERROR: {low}: stopping the run\n" in capsys.readouterr().out
+    really_close(root)
+
+
+def test_a_nearly_full_temp_drive_aborts_the_run_under_the_dialog(tmp_path, monkeypatch, capsys):
+    """The dialog is up and nobody answers: the third low reading closes it as Abort Run."""
+    tk, root = hidden_root()
+    state, status = recording_state(tmp_path)
+    readings = []
+    low = "temp drive nearly full: the reason"
+    monkeypatch.setattr(io, "temp_drive_stop_reason", lambda _c, _r: (readings.append(1), low)[1])
+    monkeypatch.setattr(io, "save_drive_problem", lambda _c: PROBLEM)
+    dialogs, timed_out = [], []
+    _ = root.after(20, lambda: dialogs.append(the_dialog(tk, root)))
+    _ = root.after(50, io.status_update_loop, root, state, status, 10)
+    _ = root.after(5000, lambda: (timed_out.append(1), the_dialog(tk, root).destroy()))
+    assert io.stop_requested(state, root) is True
+    assert not timed_out
+    assert len(readings) == 3
+    assert len(dialogs) == 1 and not dialogs[0].winfo_exists()
+    assert state.abort is True and state.stopping is False and state.abort_replace_dialog is None
+    assert state.hard_stop_reason == low
+    out = capsys.readouterr().out
+    assert f"{io.STOP_BANNER}\nERROR: {low}: stopping the run\n" in out
+    assert "Temp drive nearly full while the Replace SSD dialog is up: aborting the run; the cleanup will move nothing\n" in out
+    assert "Abort Run chosen" not in out
+    io.close_window(root)
+
+
+def test_a_temp_drive_with_room_leaves_the_dialog_alone(tmp_path, monkeypatch, capsys):
+    tk, root = hidden_root()
+    state, status = recording_state(tmp_path)
+    readings, still_up = [], []
+
+    def room(_c, _r):
+        readings.append(1)
+        if len(readings) == 5:
+            still_up.append(the_dialog(tk, root).winfo_exists())
+            _ = root.after(0, press_in_dialog, tk, root, "Continue Run")
+
+    monkeypatch.setattr(io, "temp_drive_stop_reason", room)
+    monkeypatch.setattr(io, "save_drive_problem", lambda _c: PROBLEM)
+    _ = root.after(20, io.status_update_loop, root, state, status, 10)
+    assert io.stop_requested(state, root) is False
+    assert still_up == [1]
+    assert state.abort is False and state.hard_stop_reason is None and state.abort_replace_dialog is None
+    out = capsys.readouterr().out
+    assert io.STOP_BANNER not in out and "ERROR" not in out
+    io.close_window(root)
+
+
+@pytest.mark.usefixtures("no_check_pause")
+def test_a_hard_stop_during_ssd_ready_ends_the_check(tmp_path, monkeypatch):
+    """The third low reading comes from inside SSD Ready's own window update: the press must
+    not go on to check the drive or touch the closed dialog."""
+    import time
+
+    tk, root = hidden_root()
+    state, status = recording_state(tmp_path)
+    state.low_temp_readings = io.TEMP_STOP_CONSECUTIVE_READINGS - 1
+    checks, errors = [], []
+    monkeypatch.setattr(io, "temp_drive_stop_reason", lambda _c, _r: "temp drive nearly full: the reason")
+    monkeypatch.setattr(io, "save_drive_problem", lambda _c: (checks.append(1), PROBLEM)[1])
+    monkeypatch.setattr(root, "report_callback_exception", lambda *e: errors.append(e))
+
+    def press():
+        _ = root.after(1, io.status_update_loop, root, state, status, 60_000)
+        time.sleep(0.02)  # the poll is due when SSD Ready updates the window
+        press_in_dialog(tk, root, "SSD Ready")
+
+    _ = root.after(20, press)
+    assert io.stop_requested(state, root) is True
+    assert state.abort is True and state.hard_stop_reason is not None
+    assert len(checks) == 1  # the stop's own check; none from the button
+    assert errors == []
+    io.close_window(root)
+
+
+# ------------------------------------------------- the temp drive check before the launch
+
+class Launched(Exception):
+    """Raised in place of starting the camera process."""
+
+
+def launch(tmp_path, monkeypatch) -> None:
+    """Run the launcher's main() as far as the camera process, on make_config's one camera
+    with 60-s clips."""
+    import signal
+    import sys
+
+    from test_run_metadata import make_config
+
+    config, config_path = make_config(tmp_path)
+    os.rmdir(os.path.join(config.temp_path, "status"))  # the launch wants an empty temp folder
+
+    def start(**_kwargs):
+        raise Launched
+
+    monkeypatch.setattr(sys, "argv", ["ratrixcam_IO.py", "-c", str(config_path)])
+    monkeypatch.setattr(signal, "signal", lambda _s, _h: None)
+    monkeypatch.setattr(io, "RunMetadata", lambda *_a, **_k: SimpleNamespace(start_terminal_log=lambda: True))
+    monkeypatch.setattr(io, "Process", start)
+    io.main()
+
+
+def test_a_temp_drive_too_small_for_the_rig_refuses_the_launch(tmp_path, monkeypatch, capsys):
+    temp_free(monkeypatch, int(RATE_PER_CAMERA * 60))  # one clip length
+    with pytest.raises(SystemExit) as caught:
+        launch(tmp_path, monkeypatch)
+    assert caught.value.code == 1
+    assert (
+        f"ERROR: temp drive too small for this rig: 125.0 MB free on {tmp_path / 'temp'}, about 1 min of recording "
+        "at the assumed rate; at least 375.0 MB is needed for 3 clip lengths of 60 s\n"
+    ) in capsys.readouterr().out
+    assert os.listdir(tmp_path / "temp") == []
+
+
+def test_a_temp_drive_large_enough_is_launched_on(tmp_path, monkeypatch, capsys):
+    temp_free(monkeypatch, int(RATE_PER_CAMERA * 60 * io.TEMP_STOP_CLIP_LENGTHS) + 1)
+    with pytest.raises(Launched):
+        launch(tmp_path, monkeypatch)
+    out = capsys.readouterr().out
+    assert "ERROR" not in out and "WARNING" not in out
+
+
+def test_a_temp_drive_that_cannot_be_queried_is_launched_on_with_a_warning(tmp_path, monkeypatch, capsys):
+    import shutil
+
+    def unreachable(_p):
+        raise OSError(2, "No such file or directory")
+
+    monkeypatch.setattr(shutil, "disk_usage", unreachable)
+    with pytest.raises(Launched):
+        launch(tmp_path, monkeypatch)
+    out = capsys.readouterr().out
+    assert "WARNING: temp drive could not be queried, its free space is not checked: No such file or directory\n" in out
+    assert "ERROR" not in out
 
 
 # ------------------------------------------------- the viewer's server at launch
