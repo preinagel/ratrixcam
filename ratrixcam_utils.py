@@ -1,4 +1,3 @@
-import fcntl
 import math
 import os
 import re
@@ -291,6 +290,8 @@ def flush_to_device(path: str) -> None:
     that a drive pulled right afterwards still holds it. F_FULLFSYNC (macOS) also empties the
     drive's own cache; where it is unavailable or rejected, a plain fsync is used. Used by the
     clip transfer and by the shutdown cleanup."""
+    import fcntl  # not on Windows; imported where used so that videoproc loads there
+
     fd = os.open(path, os.O_RDONLY)
     try:
         full_sync: int | None = getattr(fcntl, "F_FULLFSYNC", None)
