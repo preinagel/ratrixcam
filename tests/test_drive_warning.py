@@ -279,6 +279,116 @@ def test_an_abort_sets_the_abort_event_before_the_stop_event():
     assert order == ["abort", "stop"]
 
 
+# ------------------------------------------------- the hard stop for a nearly full temp drive
+
+def temp_free(monkeypatch, free: int) -> None:
+    """The temp drive reports this much free space."""
+    import shutil  # the launcher's shutil is this same module
+
+    from test_run_metadata import Usage
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(10**13, 10**13 - free, free))
+
+
+def two_cameras() -> Config:
+    """A stand-in config with two cameras and 60-s clips: the stop is due under 180 s."""
+    return as_config(SimpleNamespace(temp_path="/nowhere", cameras=[object(), object()], time_slice=60))
+
+
+def test_the_temp_drive_stops_the_run_only_under_the_threshold(monkeypatch):
+    rate = 10e6
+    limit = int(io.TEMP_STOP_CLIP_LENGTHS * 60 * rate)
+    temp_free(monkeypatch, 100 * limit)
+    assert io.temp_drive_stop_reason(two_cameras(), rate) is None
+    temp_free(monkeypatch, limit)
+    assert io.temp_drive_stop_reason(two_cameras(), rate) is None
+    temp_free(monkeypatch, 1_200_000_000)  # 120 s
+    assert io.temp_drive_stop_reason(two_cameras(), rate) == "temp drive nearly full: 1.2 GB free, ~2 min of recording left"
+    temp_free(monkeypatch, 600_000_000)
+    assert io.temp_drive_stop_reason(two_cameras(), rate) == "temp drive nearly full: 600.0 MB free, ~1 min of recording left"
+
+
+def test_a_temp_drive_that_cannot_be_queried_is_not_a_hard_stop(monkeypatch):
+    import shutil
+
+    def unreachable(_p):
+        raise OSError(2, "No such file or directory")
+
+    monkeypatch.setattr(shutil, "disk_usage", unreachable)
+    assert io.temp_drive_stop_reason(two_cameras(), 10e6) is None
+
+
+def test_without_a_rate_the_hard_stop_uses_the_assumed_one(monkeypatch):
+    limit = io.TEMP_STOP_CLIP_LENGTHS * 60 * RATE_PER_CAMERA * 2  # two cameras
+    temp_free(monkeypatch, int(limit * 1.01))
+    assert io.temp_drive_stop_reason(two_cameras(), None) is None
+    temp_free(monkeypatch, int(limit * 0.99))
+    assert io.temp_drive_stop_reason(two_cameras(), None) is not None
+
+
+def recording_state(tmp_path):
+    """A state with the cameras running and a real config and status writer."""
+    from datetime import datetime
+
+    from ratrixcam_status import StatusWriter
+    from test_run_metadata import make_config
+
+    state = io.State()
+    state.config, _ = make_config(tmp_path)
+    state.camera_process = as_process(RunningCameras())
+    return state, StatusWriter(state.config, "run", datetime(2026, 1, 2, 3, 4, 5))
+
+
+def test_the_poll_stops_the_run_once_when_temp_is_nearly_full(tmp_path, monkeypatch, capsys):
+    import json
+
+    _, root = hidden_root()
+    state, status = recording_state(tmp_path)
+    stops, closed = [], []
+    really_close = io.close_window
+    monkeypatch.setattr(io, "temp_drive_stop_reason", lambda _c, _r: "temp drive nearly full: the reason")
+    monkeypatch.setattr(io, "stop_requested", lambda s, w: (stops.append((s, w)), True)[1])
+    monkeypatch.setattr(io, "close_window", closed.append)
+    io.status_update_loop(root, state, status, 60_000)
+    out = capsys.readouterr().out
+    assert f"{io.STOP_BANNER}\nERROR: temp drive nearly full: the reason: stopping the run\n" in out
+    assert stops == [(state, None)]
+    assert closed == [root]
+    assert cast(tuple[str, ...], root.tk.call("after", "info")) in ((), "")  # not scheduled again
+    written = cast(dict[str, object], json.loads(status.path.read_text()))
+    run = cast(dict[str, object], written["run"])
+    assert written["recording"] is False
+    assert run["state"] == "stopping"
+    assert run["message"] == "Temp drive nearly full: the run is being stopped"
+    assert state.hard_stop_reason == "temp drive nearly full: the reason"
+
+    io.status_update_loop(root, state, status, 60_000)
+    assert len(stops) == 1 and len(closed) == 1
+    assert capsys.readouterr().out == ""
+    really_close(root)
+
+
+def test_a_temp_drive_nearly_full_at_launch_ends_the_main_loop(tmp_path, monkeypatch):
+    """The first poll already finds the drive nearly full: the recording window is built whole,
+    and its main loop then returns, as the launcher needs for the shutdown."""
+    from ratrixcam_run_metadata import RunMetadata
+
+    _, root = hidden_root()
+    root.destroy()  # only to skip without a display
+    state, status = recording_state(tmp_path)
+    assert state.config is not None
+    state.run_metadata = cast(RunMetadata, cast(object, SimpleNamespace(status=status)))
+    monkeypatch.setattr(io, "temp_drive_stop_reason", lambda _c, _r: "temp drive nearly full: the reason")
+    monkeypatch.setattr(io, "save_drive_problem", lambda _c: None)
+    window = io.create_recording_window(state, "#3b0a0a", state.config, None)
+    assert state.hard_stop_reason is None
+    timed_out = []
+    _ = window.after(5000, lambda: (timed_out.append(1), window.quit()))  # cancelled by the hard stop
+    window.mainloop()
+    assert not timed_out
+    assert state.hard_stop_reason is not None and state.abort is False
+
+
 # ------------------------------------------------- the viewer's server at launch
 
 FAKE_SERVER = """

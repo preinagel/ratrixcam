@@ -103,6 +103,15 @@ def test_the_file_has_every_field_and_no_temporary_name_left(tmp_path: Path, cap
     assert capsys.readouterr().out == ""  # a healthy drive says nothing
 
 
+def test_the_recording_key_follows_the_attribute(tmp_path: Path):
+    w = writer(tmp_path)
+    w.write(cameras_alive=True, force=True)
+    assert read(w)["recording"] is True
+    w.recording = False
+    w.write(cameras_alive=True, force=True)
+    assert read(w)["recording"] is False
+
+
 def test_machine_name_comes_from_the_config(tmp_path: Path):
     w = writer(tmp_path, machine_name="Mac 4")
     w.write(cameras_alive=True, force=True)

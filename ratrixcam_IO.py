@@ -46,6 +46,8 @@ class State:
         self.abort: bool = False  # the run ends without a usable save drive: the cleanup leaves temp untouched
         self.stopping: bool = False  # a stop request is being handled (the Replace SSD dialog may be up)
         self.viewer: subprocess.Popen[bytes] | None = None  # the viewer's server, gui/serve.py, for the run
+        # why the run stopped itself (temp drive nearly full); None otherwise
+        self.hard_stop_reason: str | None = None
 
 
 def cameras_are_distinct(config: Config) -> bool:
@@ -81,10 +83,53 @@ def time_left_text(seconds: float) -> str:
     return f"~{seconds / 3600:.1f} h"
 
 
+# The run is stopped when the temp drive has less than this many clip lengths
+# (time_slice) of recording left at the current write rate: the cameras cannot
+# go on once it is full, and the clips being written need room to be closed.
+TEMP_STOP_CLIP_LENGTHS = 3
+
+
+def temp_drive_stop_reason(config: Config, rate: float | None) -> str | None:
+    """Why the run must stop now, when the temp drive has less than
+    TEMP_STOP_CLIP_LENGTHS clip lengths of recording left at this write rate
+    (None: the assumed rate for this rig's camera count); None while there is
+    room, or when the drive cannot be queried."""
+    try:
+        free = shutil.disk_usage(config.temp_path).free
+    except OSError:
+        return None
+    seconds = seconds_until_full(free, rate if rate is not None else write_rate(len(config.cameras)))
+    if seconds >= TEMP_STOP_CLIP_LENGTHS * config.time_slice:
+        return None
+    room = f"{free / 1e9:.1f} GB" if free >= 1e9 else f"{free / 1e6:.1f} MB"
+    return f"temp drive nearly full: {room} free, {time_left_text(seconds)} of recording left"
+
+
 def status_update_loop(window: tk.Tk, state: State, status: StatusWriter, interval_ms: int) -> None:
     """Every preview_interval: write the status file the viewer reads, with the drive checks
-    and the one-line terminal notices of the save drive's transitions that come with it."""
-    status.write(cameras_alive=state.camera_process is not None and state.camera_process.is_alive())
+    and the one-line terminal notices of the save drive's transitions that come with it. A
+    temp drive that is nearly full stops the run from here: the window is closed, which ends
+    the main loop, and the poll is not scheduled again."""
+    cameras_alive = state.camera_process is not None and state.camera_process.is_alive()
+    status.write(cameras_alive=cameras_alive)
+    if cameras_alive and not state.stopping and state.hard_stop_reason is None and state.config is not None:
+        reason = temp_drive_stop_reason(state.config, status.rate)
+        if reason is not None:
+            state.hard_stop_reason = reason
+            print(STOP_BANNER)
+            print(f"ERROR: {reason}: stopping the run")
+            status.recording = False
+            status.write(
+                cameras_alive=True,
+                state="stopping",
+                message="Temp drive nearly full: the run is being stopped",
+                force=True,
+            )
+            # no window, so no Replace SSD dialog: a full temp drive cannot wait
+            # for a human, and a failed save drive check aborts the run
+            _ = stop_requested(state, None)
+            close_window(window)
+            return
     _ = window.after(interval_ms, status_update_loop, window, state, status, interval_ms)
 
 
@@ -320,7 +365,9 @@ def create_recording_window(state: State, bgcolor: str, config: Config, viewer_a
         font=text_font,
     ).pack(padx=32, pady=(0, 16))
     if state.run_metadata is not None:
-        status_update_loop(window, state, state.run_metadata.status, int(config.preview_interval * 1000))
+        # the first poll runs once the main loop does: a hard stop closes the
+        # window, which must be complete by then
+        _ = window.after(0, status_update_loop, window, state, state.run_metadata.status, int(config.preview_interval * 1000))
 
     def stop_recording():
         """The stop button, and the window's close box. With the cameras running, the save
@@ -455,8 +502,10 @@ def graceful_shutdown(state: State, stop_event: Event, abort_event: Event):
     if status is not None:
         status.write(cameras_alive=True, state="aborted" if state.abort else "stopping", force=True)
 
+    cause = "Temp drive nearly full.\n" if state.hard_stop_reason is not None else ""
+
     def tick(text: str, cameras_alive: bool) -> None:
-        stopping.show(text)
+        stopping.show(cause + text)
         if status is not None:
             status.write(cameras_alive=cameras_alive)  # at most once per preview interval
 

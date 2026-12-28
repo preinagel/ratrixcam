@@ -182,6 +182,9 @@ class StatusWriter:
         self.write_rate: WriteRateEstimate = WriteRateEstimate(config, started)
         self.state: str = "running"
         self.message: str = ""
+        # the file's `recording` key; the launcher clears it at the hard stop
+        # for a nearly full temp drive
+        self.recording: bool = True
         self._last_write: float = 0.0
         self._closed: bool = False
         self._lock: threading.Lock = threading.Lock()
@@ -255,7 +258,9 @@ class StatusWriter:
         return {
             "schema": SCHEMA,
             "written": format_time(datetime.now()),
-            "recording": True,  # false only with the hard stop for a nearly full temp drive (#41)
+            # false only from the hard stop for a nearly full temp drive on;
+            # an operator's stop leaves it true and shows in run.state
+            "recording": self.recording,
             "run": {
                 "run_id": self.run_id,
                 "started": format_time(self.started),
