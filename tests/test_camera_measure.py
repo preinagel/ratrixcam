@@ -260,9 +260,9 @@ def test_frame_times_go_beside_the_clip_one_line_per_frame(tmp_path: object):
     times.close()
     with open(path) as f:
         lines = f.read().splitlines()
-    assert lines[0] == "frame,arrived,waited_s,worked_s,kind,y_mean"
-    assert len(lines) == 5 and lines[1].startswith("0,") and lines[1].endswith(",0.0310,0.0021,frame,")  # no still: empty y_mean
-    assert lines[2].endswith(",,,duplicate,") and lines[3].endswith(",,,blank,")  # no wait, no work, no luminance
+    assert lines[0] == "frame,arrived,waited_s,worked_s,kind,y_mean,dropped"
+    assert len(lines) == 5 and lines[1].startswith("0,") and lines[1].endswith(",0.0310,0.0021,frame,,0")  # no still: empty y_mean
+    assert lines[2].endswith(",,,duplicate,,") and lines[3].endswith(",,,blank,,")  # no wait, no work, no luminance, no count
     assert lines[4].split(",")[1].endswith(".256789")  # the arrival to the microsecond
 
 
