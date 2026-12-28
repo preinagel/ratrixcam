@@ -69,6 +69,8 @@ PIX_FMT = "yuv420p"
 # first videoproc, the exact value not derived
 CRF_NO_MOTION = 40
 GOP_NO_MOTION = 1800  # group of pictures: keyframe interval for aggressive compression of no-motion videos
+# the values --crf and --crf_for accept: libx264's range for 8-bit video
+CRF_MIN, CRF_MAX = 0, 51
 
 # an encode is written under the clip's name plus this suffix, and renamed once
 # it has passed its checks; the name does not end as a video's does, so nothing
@@ -526,6 +528,43 @@ def remove_partial(partial_path: Path) -> None:
         print(f"    WARNING: partial encode not removed: {partial_path} ({e})")
 
 
+def camera_label(row: ManifestRow) -> str:
+    """The name --crf_for knows a manifest row's camera by."""
+    return f"{row.subjID}_{row.view}"
+
+
+def parse_crf_overrides(
+    crf: int | None, crf_for: list[str] | None
+) -> dict[str, int]:
+    """The --crf_for values as a dict camera -> crf; of two for one camera the
+    last counts. Raises ValueError, its message naming the option and value, for
+    a malformed value or a crf (that of --crf included) out of range."""
+
+    def check(value: int, option: str) -> None:
+        if not CRF_MIN <= value <= CRF_MAX:
+            raise ValueError(
+                f"{option}: crf must be from {CRF_MIN} to {CRF_MAX}"
+            )
+
+    if crf is not None:
+        check(crf, f"--crf {crf}")
+    by_camera: dict[str, int] = {}
+    for text in crf_for or []:
+        option = f"--crf_for {text}"
+        camera, _, number = text.rpartition("=")
+        if not camera:
+            raise ValueError(f"{option}: give it as SUBJID_VIEW=N")
+        try:
+            value = int(number)
+        except ValueError:
+            raise ValueError(
+                f"{option}: crf {number!r} is not an integer"
+            ) from None
+        check(value, option)
+        by_camera[camera] = value
+    return by_camera
+
+
 def log_not_attempted(logger: Logger, remaining: list[ManifestRow], input_root: Path) -> None:
     for row in remaining:
         logger.reset()
@@ -589,14 +628,24 @@ def main(
     call_note: str | None = None,
     motion_min_frames: int = 1,
     overlay_strip: float | None = detect_motion.OVERLAY_STRIP,
+    crf: int | None = None,
+    crf_for: list[str] | None = None,
 ) -> Path | None:
     """(optional motion detection) -> compression, for every clip the manifest(s) list.
     `call_note`, given by a caller such as the ratrixcam wrapper, is printed in place of the
     command line. Returns the run's metadata folder, or None if the run stopped before
-    processing. An overlay_strip that is None or negative is off."""
+    processing. An overlay_strip that is None or negative is off. `crf` replaces
+    the manifest's crf for every camera, and each "SUBJID_VIEW=N" of `crf_for`
+    for one camera, before `crf`; the no-motion crf stays as it is."""
 
     if overlay_strip is not None and overlay_strip < 0:
         overlay_strip = None
+
+    try:
+        crf_by_camera = parse_crf_overrides(crf, crf_for)
+    except ValueError as e:
+        print(f"ERROR: {e}. Exiting.")
+        return
 
     # confirm both roots are reachable before creating the run's metadata folder or
     # writing anything else under `output`
@@ -643,6 +692,8 @@ def main(
         "recompress": recompress,
         "overwrite_raw": overwrite_raw,
         "overwrite_compressed": overwrite_compressed,
+        "crf": crf,
+        "crf_for": crf_by_camera,
     })
 
     progress: Progress | None = None
@@ -664,6 +715,22 @@ def main(
             print("the manifest(s) list no clips. Exiting.")
             return
         print(f"{len(rows)} clip(s) listed in {len(manifest)} manifest(s)")
+
+        cameras = {camera_label(row) for row in rows}
+        unknown = [c for c in crf_by_camera if c not in cameras]
+        if unknown:
+            # the wrapper runs this once per recording run: a camera absent
+            # from one run's manifests is no reason to leave that run raw
+            print(
+                f"WARNING: --crf_for: no camera {', '.join(unknown)} in the "
+                + f"manifest(s), which list {', '.join(sorted(cameras))}; "
+                + "that override does not apply here"
+            )
+        overrides = [f"{value} for {c}" for c, value in crf_by_camera.items()]
+        if crf is not None:
+            overrides.insert(0, f"{crf} for every camera")
+        if overrides:
+            print(f"crf override: {'; '.join(overrides)}")
 
         summary = summarize_by_subject_and_view(rows)
         write_summary(run_metadata_dir / SUMMARY_FILENAME, summary)
@@ -690,7 +757,8 @@ def main(
                 print("motion review OFF: no stills; time series kept for every scored clip")
             print("brightness statistics of every scored clip are logged in compression_log.csv")
         else:
-            print("motion detection OFF: all clips will be compressed at their manifest crf regardless of motion")
+            which = "manifest or override crf" if overrides else "manifest crf"
+            print(f"motion detection OFF: all clips will be compressed at their {which} regardless of motion")
 
         log_path = run_metadata_dir / "compression_log.csv"
         motion_timeseries_path = run_metadata_dir / "motion_timeseries.csv"
@@ -816,13 +884,18 @@ def main(
                         append_motion_timeseries(motion_timeseries_path, input_path.name, motion.motion_by_frame)
                 # (7) choose the encoding: if motion detection is in use, a motionless clip gets the
                 # fixed aggressive setting; otherwise, or when motion was detected, the CRF comes
-                # from the manifest (DEFAULT_CRF if the row has none)
+                # from --crf_for, else --crf, else the manifest (DEFAULT_CRF if
+                # the row has none)
                 if found_motion is False:
-                    crf, gop = CRF_NO_MOTION, GOP_NO_MOTION
+                    clip_crf, gop = CRF_NO_MOTION, GOP_NO_MOTION
                     print("    no motion, highly lossy compression will be used")
                 else:
-                    crf, gop = (row.crf if row.crf is not None else DEFAULT_CRF), None
-                logger.crf = crf
+                    clip_crf, gop = DEFAULT_CRF, None
+                    for choice in (crf_by_camera.get(camera_label(row)), crf, row.crf):
+                        if choice is not None:
+                            clip_crf = choice
+                            break
+                logger.crf = clip_crf
 
                 # (8) video compression, under a temporary name beside the destination
                 partial_path = output_path.with_name(output_path.name + PARTIAL_SUFFIX)
@@ -831,7 +904,7 @@ def main(
                         input_path,
                         partial_path,
                         n_threads,
-                        crf,
+                        clip_crf,
                         gop,
                         compress_spd,
                         container=CONTAINER_BY_EXTENSION.get(output_path.suffix.lower(), "mp4"),
@@ -999,6 +1072,25 @@ def add_processing_arguments(parser: argparse.ArgumentParser) -> None:
         "--overwrite_compressed",
         action="store_true",
         help="replace a compressed video already at the destination with a fresh processing of the source",
+    )
+    _ = parser.add_argument(
+        "--crf",
+        default=None,
+        type=int,
+        metavar="N",
+        help="encode every clip with this crf (ffmpeg quality, "
+        + f"{CRF_MIN} to {CRF_MAX}, lower is better) in place of the "
+        + "manifest's; clips without motion under --motion_detection keep "
+        + f"their crf {CRF_NO_MOTION}",
+    )
+    _ = parser.add_argument(
+        "--crf_for",
+        default=None,
+        action="append",
+        metavar="SUBJID_VIEW=N",
+        help="as --crf, for the clips of one camera, named by the manifest's "
+        + "subjID and view, e.g. 001_cam1=23; goes before --crf; repeat the "
+        + "option for more cameras",
     )
 
 
