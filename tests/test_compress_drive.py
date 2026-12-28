@@ -262,6 +262,150 @@ def test_manifest_crf_is_used_for_motion_clips_and_overridden_for_static_ones(tm
     assert log[fname("10-02-00")]["crf"] == "25"
 
 
+# ---------------------------------------------------------------------------
+# --crf and --crf_for in place of the manifest's crf
+# ---------------------------------------------------------------------------
+
+def saved_settings(dest_root: Path) -> dict[str, object]:
+    path = latest_run_dir(dest_root, "compression_") / "settings.json"
+    return cast("dict[str, object]", json.loads(path.read_text()))
+
+
+def place_two_cameras(clip: Path, source_root: Path) -> list[str]:
+    """One clip with manifest crf 30 for each of view1 and view2, the second
+    listed in a manifest of its own; returns the arguments that add it."""
+    _ = place_clip(clip, source_root, "10-00-00", crf=30)
+    name = fname("10-00-00", view="view2")
+    place(clip, source_root / name)
+    second = source_root / "second_manifest.csv"
+    _ = second.write_text(
+        "path,subjID,view,clip_start,crf\n"
+        + f"{name},901,view2,2025-01-01 10:00:00,30\n"
+    )
+    return ["--n_threads", "4", "--manifest", str(second)]
+
+
+def test_crf_replaces_the_manifest_crf_but_not_the_no_motion_crf(
+    tmp_path, clips
+):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["R30"], source_root, "10-00-00", crf=30)
+    _ = place_clip(clips["R30"], source_root, "10-01-00")  # no manifest crf
+    _ = place_clip(clips["R30_static"], source_root, "10-02-00", crf=30)
+    _ = place_clip(clips["C30"], source_root, "10-03-00", crf=30)
+
+    result = run_compress_drive(source_root, dest_root, extra_args=[
+        "--n_threads", "4", "--motion_detection", "--motion_threshold",
+        "0.001", "--motion_percentile", "90", "--crf", "28",
+    ])
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines.count("crf override: 28 for every camera") == 1
+    log = read_log(latest_run_dir(dest_root, "compression_"))
+    assert log[fname("10-00-00")]["crf"] == "28"
+    assert log[fname("10-01-00")]["crf"] == "28"
+    assert log[fname("10-02-00")]["crf"] == "40"
+    copied = log[fname("10-03-00")]
+    assert copied["status"] == "copied" and copied["crf"] == ""
+    settings = saved_settings(dest_root)
+    assert settings["crf"] == 28 and settings["crf_for"] == {}
+
+
+@pytest.mark.parametrize(
+    "crf_args, other_crf, setting, printed",
+    [
+        ([], "30", None, "crf override: 0 for 901_view1"),
+        (
+            ["--crf", "28"], "28", 28,
+            "crf override: 28 for every camera; 0 for 901_view1",
+        ),
+    ],
+)
+def test_crf_for_applies_to_its_camera_only_and_goes_before_crf(
+    tmp_path, clips, crf_args, other_crf, setting, printed
+):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    two_cameras = place_two_cameras(clips["R30"], source_root)
+
+    # 0 is a crf like any other, not an absent one
+    result = run_compress_drive(source_root, dest_root, extra_args=[
+        *two_cameras, "--crf_for", "901_view1=0", *crf_args,
+    ])
+    assert result.returncode == 0, result.stderr
+    assert printed in result.stdout.splitlines()
+    log = read_log(latest_run_dir(dest_root, "compression_"))
+    assert log[fname("10-00-00")]["crf"] == "0"
+    assert log[fname("10-00-00", view="view2")]["crf"] == other_crf
+    settings = saved_settings(dest_root)
+    assert settings["crf"] == setting
+    assert settings["crf_for"] == {"901_view1": 0}
+
+
+@pytest.mark.parametrize(
+    "crf_args, message",
+    [
+        (["--crf", "52"], "--crf 52: crf must be from 0 to 51"),
+        (["--crf=-1"], "--crf -1: crf must be from 0 to 51"),
+        (
+            ["--crf_for", "901_view1=52"],
+            "--crf_for 901_view1=52: crf must be from 0 to 51",
+        ),
+        (
+            ["--crf_for", "901_view1"],
+            "--crf_for 901_view1: give it as SUBJID_VIEW=N",
+        ),
+        (
+            ["--crf_for", "901_view1=low"],
+            "--crf_for 901_view1=low: crf 'low' is not an integer",
+        ),
+    ],
+)
+def test_an_unusable_crf_option_is_refused_and_nothing_is_written(
+    tmp_path, clips, crf_args, message
+):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["R30"], source_root, "10-00-00")
+    result = run_compress_drive(source_root, dest_root, extra_args=crf_args)
+    assert f"ERROR: {message}. Exiting." in result.stdout
+    assert list(dest_root.iterdir()) == []
+
+
+def test_crf_for_an_unlisted_camera_is_a_warning_and_the_run_goes_on(tmp_path, clips):
+    """The wrapper runs compress once per recording run; a camera absent from one
+    run's manifests must not leave that run unprocessed."""
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["R30"], source_root, "10-00-00", crf=30)
+    # the subject prefix is not part of the camera's name
+    result = run_compress_drive(
+        source_root, dest_root, extra_args=["--crf_for", "subj901_view1=23"]
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        "WARNING: --crf_for: no camera subj901_view1 in the manifest(s), "
+        + "which list 901_view1; that override does not apply here"
+    ) in result.stdout
+    log = read_log(latest_run_dir(dest_root, "compression_"))
+    assert log[fname("10-00-00")]["crf"] == "30"  # the manifest's, untouched
+    assert dest_path(dest_root, "10-00-00").exists()
+
+
+def test_a_run_without_crf_options_records_and_prints_no_override(
+    tmp_path, clips
+):
+    source_root, dest_root = tmp_path / "source", tmp_path / "dest"
+    dest_root.mkdir()
+    _ = place_clip(clips["C30"], source_root, "10-00-00")
+    result = run_compress_drive(source_root, dest_root)
+    assert result.returncode == 0, result.stderr
+    assert "crf override" not in result.stdout
+    settings = saved_settings(dest_root)
+    assert settings["crf"] is None and settings["crf_for"] == {}
+
+
 @pytest.mark.parametrize("min_frames, k, found", [(1, 1, True), (2, 2, False)])
 def test_motion_is_judged_on_the_kth_highest_frame_not_an_interpolation(monkeypatch, min_frames, k, found):
     scores = np.array([0.0] * 98 + [0.0005, 0.002])
