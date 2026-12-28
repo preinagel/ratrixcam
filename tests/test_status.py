@@ -261,6 +261,7 @@ def test_before_the_rig_is_measured_both_rates_in_the_file_are_the_assumed_rate(
         "average_bytes_per_s": write_rate(1),
         "conservative_bytes_per_s": write_rate(1),
         "in_use": "assumed",
+        "offline_cameras": [],  # #59: none while unmeasured
     }
     for drive in (status["save_drive"], status["temp_drive"]):
         assert drive["seconds_until_full_average"] == drive["seconds_until_full"]
@@ -284,6 +285,7 @@ def test_once_measured_the_file_has_both_rates_and_both_projections(tmp_path: Pa
             "average_bytes_per_s": average,
             "conservative_bytes_per_s": conservative,
             "in_use": in_use,
+            "offline_cameras": [],  # #59: both cameras have recent clips
         }
         assert w.write_rate.average_rate() == average and w.write_rate.conservative_rate() == conservative
         for drive in (status["save_drive"], status["temp_drive"]):
@@ -430,6 +432,86 @@ def test_once_measured_the_size_a_transfer_needs_is_one_camera_s_clip(tmp_path: 
     assert snap(w, True)["save_drive"]["accepting_clips"] is False
     save_free(monkeypatch, 61 * MB)
     assert snap(w, True)["save_drive"]["accepting_clips"] is True
+
+
+CAMERA_2 = "subj002_cam2"  # two_cameras' second camera, by its name
+
+
+def test_a_camera_without_clips_for_over_an_hour_leaves_both_rates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    w = two_cameras(tmp_path)
+    save_free(monkeypatch, 10**12)
+    list_clip(w, 1, 6 * MB)
+    for index in range(1, 63):
+        list_clip(w, index, 3 * MB, camera=CAMERA_2)
+    # the first camera's one clip ended at 60 s: at exactly an hour later it
+    # still counts, a second after that it is offline
+    run_time(w, 60 + ratrixcam_status.OFFLINE_AFTER_S)
+    status = snap(w, True)
+    assert status["write_rate"]["offline_cameras"] == []
+    assert status["write_rate"]["average_bytes_per_s"] == 6 * MB / 60 + 3 * MB / 60
+    assert status["write_rate"]["conservative_bytes_per_s"] == 6 * MB / 60 + 3 * MB / 60
+    run_time(w, 61 + ratrixcam_status.OFFLINE_AFTER_S)
+    status = snap(w, True)
+    assert status["write_rate"]["offline_cameras"] == [CAMERA]
+    assert status["write_rate"]["average_bytes_per_s"] == 3 * MB / 60  # the second camera's alone
+    assert status["write_rate"]["conservative_bytes_per_s"] == 3 * MB / 60
+    assert status["save_drive"]["seconds_until_full"] == round(10**12 / (3 * MB / 60))
+    assert w.write_rate.offline_s[CAMERA] == 0  # counted only when its clips resume
+
+
+def test_when_clips_resume_the_time_away_leaves_the_camera_s_run_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    w = writer(tmp_path)
+    save_free(monkeypatch, 10**12)
+    list_clip(w, 1, 6 * MB)
+    list_clip(w, 2, 6 * MB)
+    run_time(w, 2 * 3600)
+    assert snap(w, True)["write_rate"]["offline_cameras"] == [CAMERA]
+    list_clip(w, 182, 12 * MB)  # starts 3 hours after clip 2 did
+    run_time(w, 182 * 60 + 13 + 1)
+    status = snap(w, True)
+    assert status["write_rate"]["offline_cameras"] == []
+    assert w.write_rate.offline_s[CAMERA] == 3 * 3600 - 60
+    assert status["write_rate"]["average_bytes_per_s"] == 24 * MB / 180  # three clips over the three clip lengths they cover
+
+
+def test_a_gap_of_an_hour_or_less_counts_against_the_rate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    w = writer(tmp_path)
+    save_free(monkeypatch, 10**12)
+    list_clip(w, 1, 6 * MB)
+    list_clip(w, 62, 6 * MB)  # an hour after clip 1 ended
+    run_time(w, 62 * 60 + 13 + 1)
+    assert w.rate == 12 * MB / (62 * 60)
+    assert w.write_rate.offline_s[CAMERA] == 0
+
+
+def test_a_rig_with_every_camera_offline_has_rates_of_zero_and_no_projection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    w = writer(tmp_path)  # one camera
+    list_clip(w, 1, 6 * MB)
+    run_time(w, 2 * 3600)
+    save_free(monkeypatch, 10**12)
+    w.write(cameras_alive=True, force=True)
+    status = read(w)
+    assert status["write_rate"] == {
+        "measured": True,
+        "average_bytes_per_s": 0,
+        "conservative_bytes_per_s": 0,
+        "in_use": "average",
+        "offline_cameras": [CAMERA],
+    }
+    for drive in (status["save_drive"], status["temp_drive"]):
+        assert drive["free_bytes"] == 10**12
+        for key in ("seconds_until_full", "seconds_until_full_average", "seconds_until_full_conservative"):
+            assert drive[key] is None
+    assert w.rate is None  # the launcher then projects at the assumed rate instead of dividing by 0
+
+
+def test_before_the_rig_is_measured_no_camera_is_offline(tmp_path: Path):
+    w = two_cameras(tmp_path)
+    list_clip(w, 1, 6 * MB)  # the first camera only
+    run_time(w, 2 * 3600)
+    status = snap(w, True)
+    assert status["write_rate"]["measured"] is False
+    assert status["write_rate"]["offline_cameras"] == []
 
 
 def test_writes_are_limited_to_one_per_preview_interval_unless_forced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
