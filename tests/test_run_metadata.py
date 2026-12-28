@@ -73,6 +73,49 @@ def no_end_pause(monkeypatch):
     monkeypatch.setattr(ratrixcam_run_metadata, "END_PAUSE_INTERVALS", 0)
 
 
+SYSTEM_LOG_TEXT = "Timestamp Ty Process[PID:TID]\n2026-01-02 03:04:05.000 Df powerd[1:1] woke\n"
+
+
+@pytest.fixture(scope="module")
+def stand_in_log_folder(tmp_path_factory) -> Path:
+    """A folder holding an executable named log that prints SYSTEM_LOG_TEXT."""
+    folder = tmp_path_factory.mktemp("stand_in_log")
+    script = folder / "log"
+    _ = script.write_text(f"#!/bin/sh\ncat <<'END'\n{SYSTEM_LOG_TEXT}END\n")
+    script.chmod(0o755)
+    return folder
+
+
+def stand_in_for_log(monkeypatch, answer) -> list[list[str]]:
+    """Make subprocess.run hand every `log` command to answer(command, **kwargs) and run any
+    other command as usual. Returns the list the `log` commands are recorded in."""
+    real_run = subprocess.run
+    commands: list[list[str]] = []
+
+    def run(command, *args, **kwargs):
+        if command[0] != "log":
+            return real_run(command, *args, **kwargs)
+        commands.append(command)
+        return answer(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)  # the module's subprocess is this same one
+    return commands
+
+
+def two_log_lines(command, stdout, **_kwargs) -> subprocess.CompletedProcess[str]:
+    _ = stdout.write(SYSTEM_LOG_TEXT)
+    return subprocess.CompletedProcess(command, 0, stderr="")
+
+
+@pytest.fixture(autouse=True)
+def system_log_commands(monkeypatch, stand_in_log_folder) -> list[list[str]]:
+    """No test runs the real `log`, which reads the machine's whole log store: this process
+    gets two_log_lines, and a program a test starts finds the stand-in first on its PATH.
+    Returns the `log` commands this process gave."""
+    monkeypatch.setenv("PATH", f"{stand_in_log_folder}{os.pathsep}{os.environ['PATH']}")
+    return stand_in_for_log(monkeypatch, two_log_lines)
+
+
 def test_terminal_log_captures_parent_and_spawned_child_output(tmp_path):
     """Run a tiny program in a subprocess so the fd juggling cannot disturb pytest itself."""
     config, config_path = make_config(tmp_path)
@@ -484,6 +527,123 @@ def test_a_failed_gathering_skips_the_move(tmp_path, monkeypatch, capsys):
     assert "WARNING: run metadata folder not moved because the gathering failed; left in <temp>/" in out
     assert (temp / "Screenshot.png").exists()
     assert run.log_path.exists()
+
+
+# ------------------------------------------------- the system log extract (GitHub #88)
+
+def system_log_name(run: RunMetadata) -> str:
+    return f"system_log_{run.run_id}.txt"
+
+
+def test_the_shutdown_writes_a_system_log_extract_into_the_run_folder(tmp_path, monkeypatch, capsys, system_log_commands):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    run, temp = start_run_with_a_still(tmp_path)
+
+    run.collect_at_shutdown()
+
+    assert (run.run_dir / system_log_name(run)).read_text() == SYSTEM_LOG_TEXT
+    assert f"System log extract: 2 lines written to <temp>/{RUN_METADATA_DIRNAME}/{system_log_name(run)}\n" in capsys.readouterr().out
+    assert not temp.exists()
+    assert len(system_log_commands) == 1
+    command = system_log_commands[0]
+    assert command[:4] == ["log", "show", "--start", f"{run.started:%Y-%m-%d %H:%M:%S}"]
+    assert command[4:] == ["--style", "compact", "--predicate", ratrixcam_run_metadata.SYSTEM_LOG_PREDICATE]
+
+
+def test_the_system_log_predicate_is_the_filter_of_the_issue():
+    assert ratrixcam_run_metadata.SYSTEM_LOG_PREDICATE == (
+        'subsystem == "com.apple.powerd" OR (subsystem CONTAINS "usb" OR eventMessage CONTAINS[c] "usb attach" OR eventMessage CONTAINS[c] "usb detach") OR subsystem CONTAINS "cmio" OR process == "softwareupdated" OR process == "mobileassetd" OR process == "mds_stores" OR process == "backupd" OR process == "timed"'
+    )
+
+
+def times_out(command, stdout, timeout, **_kwargs):
+    _ = stdout.write("cut off")
+    raise subprocess.TimeoutExpired(command, timeout)
+
+
+def exits_with_an_error(command, stdout, **_kwargs):
+    _ = stdout.write("cut off")
+    return subprocess.CompletedProcess(command, 1, stderr="log: Could not open local log store\nsecond line\n")
+
+
+def exits_with_an_error_and_no_message(command, **_kwargs):
+    return subprocess.CompletedProcess(command, 64, stderr="")
+
+
+def is_not_installed(_command, **_kwargs):
+    raise FileNotFoundError(2, "No such file or directory", "log")
+
+
+@pytest.mark.parametrize(
+    ("answer", "warning"),
+    [
+        (times_out, "WARNING: system log extract gave up after 600 s\n"),
+        (exits_with_an_error, "WARNING: system log extract failed: log: Could not open local log store\n"),
+        (exits_with_an_error_and_no_message, "WARNING: system log extract failed: exit code 64\n"),
+        (is_not_installed, "WARNING: system log extract failed: No such file or directory\n"),
+    ],
+)
+def test_a_system_log_extract_that_fails_leaves_no_file_and_the_shutdown_goes_on(tmp_path, monkeypatch, capsys, answer, warning):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    commands = stand_in_for_log(monkeypatch, answer)
+    run, temp = start_run_with_a_still(tmp_path)
+
+    run.collect_at_shutdown()
+
+    assert len(commands) == 1
+    out = capsys.readouterr().out
+    assert warning in out
+    assert "System log extract:" not in out and "second line" not in out
+    assert not (run.run_dir / system_log_name(run)).exists()
+    assert (run.run_dir / "Screenshot.png").exists()
+    assert not temp.exists()
+
+
+def test_the_system_log_extract_is_skipped_off_macos(tmp_path, monkeypatch, capsys, system_log_commands):
+    monkeypatch.setattr(sys, "platform", "linux")
+    run, temp = start_run_with_a_still(tmp_path)
+
+    run.collect_at_shutdown()
+
+    assert capsys.readouterr().out.count("System log extract skipped: not macOS\n") == 1
+    assert system_log_commands == []
+    assert not (run.run_dir / system_log_name(run)).exists()
+    assert not temp.exists()
+
+
+def test_an_abort_does_not_extract_the_system_log(tmp_path, monkeypatch, capsys, system_log_commands):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    run, _ = start_run_with_a_still(tmp_path)
+
+    run.collect_at_shutdown(abort=True)
+
+    assert system_log_commands == []
+    assert "ystem log extract" not in capsys.readouterr().out
+    assert not (run.temp_run_dir / system_log_name(run)).exists()
+
+
+def test_the_by_hand_collection_extracts_the_system_log_from_the_runs_start(tmp_path, monkeypatch, system_log_commands):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    run, _ = start_run_with_a_still(tmp_path)
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 0
+
+    assert (run.run_dir / system_log_name(run)).read_text() == SYSTEM_LOG_TEXT
+    assert [command[3] for command in system_log_commands] == [f"{run.started:%Y-%m-%d %H:%M:%S}"]
+
+
+def test_an_extract_left_by_an_earlier_cleanup_is_kept_not_overwritten(tmp_path, monkeypatch, capsys, system_log_commands):
+    """A shutdown whose move to the save drive failed leaves its extract in temp; the
+    by-hand collection days later would get less from the store, so it keeps the file."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    run, _ = start_run_with_a_still(tmp_path)
+    _ = (run.temp_run_dir / system_log_name(run)).write_text("earlier extract\n")
+
+    run.collect_at_shutdown()
+
+    assert (run.run_dir / system_log_name(run)).read_text() == "earlier extract\n"
+    assert system_log_commands == []
+    assert "System log extract already present from an earlier cleanup; kept:" in capsys.readouterr().out
 
 
 # ------------------------------------------------- the save drive check at the stop click

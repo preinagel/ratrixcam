@@ -69,6 +69,21 @@ ROWS_ADDED_LINE = "Manifest rows added at cleanup"
 # a status file younger than this many preview intervals means that a recorder
 # is running: it writes the file once per interval
 RUNNING_STATUS_INTERVALS = 3
+# the extract of the macOS unified log, written into the run folder at shutdown:
+# the system prunes its own store within days, and that log is the only record of
+# what the machine was doing around a stall
+SYSTEM_LOG_FILENAME = "system_log_{run_id}.txt"
+# what the extract keeps: power management, USB, camera I/O, software updates,
+# Spotlight, Time Machine and clock setting. By subsystem and process: the
+# message text alone does not identify them
+SYSTEM_LOG_PREDICATE = (
+    'subsystem == "com.apple.powerd"'
+    + ' OR (subsystem CONTAINS "usb" OR eventMessage CONTAINS[c] "usb attach" OR eventMessage CONTAINS[c] "usb detach")'
+    + ' OR subsystem CONTAINS "cmio"'
+    + ' OR process == "softwareupdated" OR process == "mobileassetd"'
+    + ' OR process == "mds_stores" OR process == "backupd" OR process == "timed"'
+)
+SYSTEM_LOG_TIMEOUT = 600  # seconds; an extract still running then is killed and reported
 
 
 def save_drive_problem(config: Config) -> str | None:
@@ -265,6 +280,7 @@ class RunMetadata:
         """After the cameras have stopped: add to the per-camera manifests every row the
         cameras reported they could not write (read back from this run's terminal log);
         write the per-camera run summary beside the manifests (_write_run_summary);
+        extract the system log since the run's start (_extract_system_log);
         re-request the transfer of every clip still in temp that has a manifest row, and
         delete those without one that are not video (_settle_stranded_clips); gather the
         status stills, every loose file in temp (screenshots, anything the user dropped
@@ -298,6 +314,7 @@ class RunMetadata:
             print("Manifest rows were already added by an earlier cleanup; not added again")
         if not abort:
             self._write_run_summary()
+            self._extract_system_log()
             _, left = self._settle_stranded_clips()
             if self._gather_into_run_folder():
                 moved = self._move_run_folder_to_save()
@@ -646,6 +663,46 @@ class RunMetadata:
             print(f"WARNING: could not write the run summary {self.short(path)}: {_error_text(e)}")
             return
         print(f"Run summary written to {self.short(path)}")
+
+    def _extract_system_log(self) -> None:
+        """Write the macOS unified log's entries since the run's start, filtered by
+        SYSTEM_LOG_PREDICATE, into the run's metadata folder. The store reaches back a few
+        days only, so the extract of a long run, or of one collected by hand days later,
+        holds what is left of it. An extract that fails or takes longer than
+        SYSTEM_LOG_TIMEOUT is a WARNING only, and its partial file is removed."""
+        if sys.platform != "darwin":
+            print("System log extract skipped: not macOS")
+            return
+        path = self.temp_run_dir / SYSTEM_LOG_FILENAME.format(run_id=self.run_id)
+        try:
+            # an earlier cleanup (one whose move to the save drive failed) may
+            # have left an extract made while the store still held the run:
+            # a by-hand collection days later keeps it
+            if path.is_file() and path.stat().st_size > 0:
+                print(f"System log extract already present from an earlier cleanup; kept: {self.short(path)}")
+                return
+        except OSError:
+            pass
+        command = ["log", "show", "--start", self.started.strftime("%Y-%m-%d %H:%M:%S"), "--style", "compact", "--predicate", SYSTEM_LOG_PREDICATE]
+        try:
+            self.temp_run_dir.mkdir(parents=True, exist_ok=True)
+            with open(path, "w") as out:
+                result = subprocess.run(command, stdout=out, stderr=subprocess.PIPE, text=True, errors="replace", timeout=SYSTEM_LOG_TIMEOUT)
+            if result.returncode == 0:
+                with open(path, "rb") as f:
+                    count = sum(1 for _ in f)
+                print(f"System log extract: {count} lines written to {self.short(path)}")
+                return
+            reason = (result.stderr.strip().splitlines() or [f"exit code {result.returncode}"])[0]
+            print(f"WARNING: system log extract failed: {reason}")
+        except subprocess.TimeoutExpired:
+            print(f"WARNING: system log extract gave up after {SYSTEM_LOG_TIMEOUT} s")
+        except OSError as e:
+            print(f"WARNING: system log extract failed: {_error_text(e)}")
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            print(f"WARNING: could not remove the partial system log extract {self.short(path)}: {_error_text(e)}")
 
 
 def _started_from_run_id(run_id: str) -> datetime:
