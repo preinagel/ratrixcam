@@ -15,7 +15,15 @@ and <destination> as the output root; then, appended to that compression run's o
 log, the run's folder is copied whole to <destination>/ratrixcam_run_metadata/<run id>/, never
 overwriting a destination file that differs in size. Run folders that could not be processed
 are carried the same way afterwards and reported on the terminal only. Under <root> only the
-listed clips and the run folders are read; nothing under <root> is deleted.
+listed clips, the run folders and the root sidecar files are read; nothing under <root> is
+deleted.
+
+root sidecar files: files an operator records directly at <root> (--root_sidecars, default
+macstate*.txt). compress copies them into every run folder under <root> before the first
+transfer, so they travel with the folders. confirm copies them into every run folder and its
+destination copy before the runs are checked and, with --delete, removes from <root> those
+every run folder's destination copy holds byte for byte, without a typed confirmation of
+their own. A file of the same name with other content is never overwritten.
 
 confirm: the same run by run, with confirm_and_delete: each run's listed clips are verified
 against the destination and, with --delete, the verified ones are deleted after the tool's
@@ -47,7 +55,7 @@ from pprint import pprint
 from typing import IO, Any, Callable, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the repo root, where ratrixcam_naming lives
-from ratrixcam_naming import FRAME_TIMES_SUFFIX, MANIFEST_SUFFIX, MANIFESTS_DIRNAME, NOTES_FILENAME, RUN_METADATA_DIRNAME  # noqa: E402
+from ratrixcam_naming import FRAME_TIMES_SUFFIX, MANIFEST_SUFFIX, MANIFESTS_DIRNAME, NOTES_FILENAME, RUN_METADATA_DIRNAME, STATUS_FILENAME  # noqa: E402
 
 import compress_drive  # noqa: E402
 import confirm_and_delete  # noqa: E402
@@ -60,6 +68,8 @@ LEFTOVER_LISTED_CLIPS = "leftover_listed_clips.csv"
 LEFTOVER_RUN_FOLDERS = "leftover_run_folders.csv"
 LEFTOVER_UNLISTED_FILES = "leftover_unlisted_files.csv"
 LEFTOVER_FILENAMES = {LEFTOVER_LISTED_CLIPS, LEFTOVER_RUN_FOLDERS, LEFTOVER_UNLISTED_FILES}
+# files an operator records at the drive root, carried into every run folder
+DEFAULT_ROOT_SIDECARS = ["macstate*.txt"]
 KEPT_NO_DELETE = "verified; --delete not set"
 # reasons a run folder is listed as kept even when no file is found in it
 SOURCE_UNVERIFIABLE = "cannot verify: source folder empty or unreadable"
@@ -192,6 +202,103 @@ def transfer_folders(label: str, folders: list[Path], destination_of: Callable[[
     return line
 
 
+# ----------------------------------------------------------------------------- root sidecar files
+
+def root_sidecar_files(root: Path, patterns: list[str]) -> list[Path]:
+    """The files directly at the root whose name matches one of the fnmatch patterns, sorted.
+    Never a clip, the status file or this program's own leftover_*.csv, whatever the pattern."""
+    return sorted(
+        p for p in root.iterdir()
+        if any(fnmatch(p.name, pattern) for pattern in patterns)
+        and p.name not in LEFTOVER_FILENAMES
+        and p.name != STATUS_FILENAME
+        and p.suffix.lower() != VIDEO_SUFFIX
+        and p.is_file()
+    )
+
+
+def place_sidecars(files: list[Path], folder: Path) -> tuple[int, list[str]]:
+    """Copy each file into `folder`, created if need be, unless a file of that name is already
+    there; one with other content is reported and never overwritten. Returns (number copied,
+    names present with different content)."""
+    n_copied = 0
+    differing: list[str] = []
+    for path in files:
+        target = folder / path.name
+        try:
+            if not target.exists():
+                folder.mkdir(parents=True, exist_ok=True)
+                _ = shutil.copy2(path, target)
+                n_copied += 1
+            elif not filecmp.cmp(path, target, shallow=False):
+                differing.append(path.name)
+                print(f"WARNING: {path.name} already in {folder} with different content; not overwritten")
+        except OSError as e:
+            # a read-only or full drive: the file is not placed, the run goes on
+            differing.append(path.name)
+            print(f"WARNING: {path.name} could not be copied into {folder}: {e.strerror or e}")
+    return n_copied, differing
+
+
+def place_root_sidecars(files: list[Path], run_folders: list[Path], destination: Path | None = None) -> None:
+    """Place the root sidecar files into every run folder and, when `destination` is given,
+    into each run folder's destination copy; print one summary line. A file counts as placed
+    when every one of those folders holds it."""
+    if not files:
+        print("root sidecar files: none")
+        return
+    not_placed: set[str] = set()
+    for folder in run_folders:
+        _, differing = place_sidecars(files, folder)
+        not_placed.update(differing)
+        if destination is not None:
+            _, differing = place_sidecars(files, metadata_destination(folder, destination))
+            not_placed.update(differing)
+    n_placed = len(files) - len(not_placed) if run_folders else 0
+    copies = "" if destination is None else " and their destination copies"
+    print(f"root sidecar files: {n_placed} file(s) placed into {len(run_folders)} run folder(s){copies}")
+
+
+def remove_root_sidecars(files: list[Path], run_folders: list[Path], destination: Path, kept_runs: dict[str, str]) -> bool:
+    """Remove from the root each sidecar file that every run folder's destination copy holds
+    byte for byte, provided every run folder itself was verified at its destination in this
+    run (deleted, or kept for a reason that starts with "verified"); say why any other is
+    kept. `run_folders` are those found at the start, whether or not they have been deleted
+    since; `kept_runs` maps the run ids still on the drive to why. Returns False if a
+    removal failed."""
+    all_removed = True
+    for path in files:
+        if not path.is_file():  # gone from the root since the start
+            continue
+        unverified: list[str] = []
+        unarchived: list[str] = []
+        for folder in run_folders:
+            reason = kept_runs.get(folder.name)
+            if reason is not None and not reason.startswith("verified"):
+                unarchived.append(folder.name)
+            copy = metadata_destination(folder, destination) / path.name
+            if not copy.is_file() or not filecmp.cmp(path, copy, shallow=False):
+                unverified.append(folder.name)
+        if not run_folders:
+            print(f"root sidecar {path.name} kept: no run folder on this drive")
+        elif unverified:
+            where = ", ".join(f"{name}'s destination" for name in unverified)
+            print(f"root sidecar {path.name} kept: not verified in {where}")
+        elif unarchived:
+            # the copy is there, but the run itself is not archived yet
+            which = ", ".join(unarchived)
+            print(f"root sidecar {path.name} kept: run folder {which} not verified at the destination")
+        else:
+            try:
+                path.unlink()
+            except OSError as e:
+                print(f"ERROR: root sidecar {path.name} not removed: {e}")
+                all_removed = False
+            else:
+                print(f"root sidecar {path.name} removed from the root: its copy is in every run folder's destination")
+    return all_removed
+
+
 # ----------------------------------------------------------------------------- the two commands
 
 class AppendedSection:
@@ -249,11 +356,14 @@ def runs_to_process(
 
 def compress(
     root: Path, destination: Path, studyname: str | None = None, subject_prefix: str | None = None,
+    root_sidecars: list[str] | None = None,
     **options: Any,  # pyright: ignore[reportExplicitAny, reportAny]  # the tool's options as argparse parsed them, passed through
 ) -> int:
     """compress_drive once per run found under root, each followed by its run folder; then
     the run folders that could not be processed, reported on the terminal only. `studyname`
     and `subject_prefix`, when given, apply to every run in place of its config copy.
+    `root_sidecars` are the name patterns of the root files placed into every run folder
+    beforehand (None: DEFAULT_ROOT_SIDECARS).
     `options` are compress_drive's processing options as parsed by add_processing_arguments.
     Returns the exit code."""
     if not (root / RUN_METADATA_DIRNAME).is_dir():
@@ -261,6 +371,8 @@ def compress(
         return 1
     problems: list[str] = []
     ready, _ = runs_to_process(root, studyname, subject_prefix, problems)
+    sidecars = root_sidecar_files(root, DEFAULT_ROOT_SIDECARS if root_sidecars is None else root_sidecars)
+    place_root_sidecars(sidecars, find_run_metadata_dirs(root))
     processed: set[str] = set()
     for run, run_studyname, run_prefix in ready:
         run_header(run.run_id)
@@ -383,11 +495,13 @@ def inventory_leftovers(
     listed: dict[Path, tuple[ManifestRow, str]],
     statuses: dict[Path, tuple[str, str, bool]],
     kept_runs: dict[str, str],
+    sidecars: list[Path] | None = None,
 ) -> Leftovers:
     """Everything under root after the runs were processed, classified; the system folders at
     the root are not looked into. `listed` maps each manifest-listed clip (resolved) to its
     row and run id; `statuses` holds the confirm status and reason of the clips a run
-    checked; `kept_runs` the remaining run folders and why they remain."""
+    checked; `kept_runs` the remaining run folders and why they remain; `sidecars` the root
+    sidecar files, listed by name with the ratrixcam-looking files."""
     leftovers = Leftovers()
     folders_with_files: set[Path] = set()
     all_folders: set[Path] = set()
@@ -423,7 +537,7 @@ def inventory_leftovers(
             )
         elif path.suffix.lower() == VIDEO_SUFFIX:
             leftovers.videos.append(rel)
-        elif looks_ratrixcam(path.name):
+        elif looks_ratrixcam(path.name) or path in (sidecars or []):
             leftovers.ratrixcam_like.append(rel)
         else:
             leftovers.other_files += 1
@@ -509,13 +623,16 @@ def confirm(
     studyname: str | None = None,
     subject_prefix: str | None = None,
     no_pause: bool = False,
+    root_sidecars: list[str] | None = None,
     **options: Any,  # pyright: ignore[reportExplicitAny, reportAny]  # the tool's options as argparse parsed them, passed through
 ) -> int:
     """confirm_and_delete once per run found under root, on that run's listed clips only,
     pausing for Enter between runs unless `no_pause`; then the runs that could not be
-    processed and what would remain, reported on the terminal only. `options` are
-    confirm_and_delete's options as parsed by its add_processing_arguments. Returns the
-    exit code."""
+    processed and what would remain, reported on the terminal only. The root files matching
+    the `root_sidecars` name patterns (None: DEFAULT_ROOT_SIDECARS) are placed into every
+    run folder and its destination copy beforehand and, with the delete option, removed from
+    the root afterwards. `options` are confirm_and_delete's options as parsed by its
+    add_processing_arguments. Returns the exit code."""
     if not (root / RUN_METADATA_DIRNAME).is_dir():
         print(f"ERROR: no {RUN_METADATA_DIRNAME} folder under {root}; nothing to process")
         return 1
@@ -527,6 +644,9 @@ def confirm(
             listed.update({(root / row.path).resolve(): (row, run.run_id) for row in read_manifests(run.manifests)})
         except ManifestError:
             pass  # confirm_and_delete reports it for the runs it processes
+    run_folders = find_run_metadata_dirs(root)
+    sidecars = root_sidecar_files(root, DEFAULT_ROOT_SIDECARS if root_sidecars is None else root_sidecars)
+    place_root_sidecars(sidecars, run_folders, destination)
     statuses: dict[Path, tuple[str, str, bool]] = {}
     processed = 0
     root_lost = removal_failed = False
@@ -572,7 +692,9 @@ def confirm(
     if not root.is_dir():  # an inventory of a missing root would read as empty
         print(f"\nratrixcam folder <source> = {root} is gone: not inventoried")
         return 1
-    leftovers = inventory_leftovers(root, listed, statuses, kept_runs)
+    if options.get("delete"):
+        removal_failed = not remove_root_sidecars(sidecars, run_folders, destination, kept_runs) or removal_failed
+    leftovers = inventory_leftovers(root, listed, statuses, kept_runs, sidecars)
     report_leftovers(root, leftovers)
     if leftovers.has_csv_content():
         try:
@@ -610,6 +732,11 @@ if __name__ == "__main__":
             "--subject_prefix", type=str, default=None,
             help="subject prefix of the destination paths of every run, in place of each run's config copy; '' for none",
         )
+        _ = sub.add_argument(
+            "--root_sidecars", type=str, action="append", default=None, metavar="PATTERN",
+            help=f"name pattern of files directly at the root to carry in every run folder, in place of {' '.join(DEFAULT_ROOT_SIDECARS)}; "
+            + "repeat for several patterns; '' for none",
+        )
     compress_drive.add_processing_arguments(compress_parser)
     confirm_and_delete.add_processing_arguments(confirm_parser)
     _ = confirm_parser.add_argument("--no_pause", action="store_true", help="do not wait for Enter between runs (unattended use)")
@@ -633,6 +760,7 @@ if __name__ == "__main__":
         "studyname": "default: each run's config copy",
         "subject_prefix": "default: each run's config copy",
         "decode": "default: on with --delete, off otherwise",
+        "root_sidecars": f"default: {' '.join(DEFAULT_ROOT_SIDECARS)}",
     }
     print(f"\nconfiguration ({command}):")
     pprint({k: (DEFAULT_NOTES.get(k, "default") if v is None else v) for k, v in kwargs.items()}, sort_dicts=False)  # pyright: ignore[reportAny]  # argparse hands back Any

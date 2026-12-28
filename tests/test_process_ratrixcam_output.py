@@ -513,3 +513,153 @@ def test_confirm_delete_refuses_when_a_listed_clip_is_not_at_the_destination(tmp
     assert result.returncode == 0, result.stderr + result.stdout  # the run completed; the refusal is the tool's verdict
     assert "REFUSING to delete" in result.stdout
     assert (root / f"{STUDY}_{SUBJECT}_view1_{DATE}" / fname("10-00-00")).exists()
+
+
+# ----------------------------------------------------------------------------- root sidecar files
+
+SIDECAR = "macstate_20261227_1200_check.txt"
+SECOND_RUN_ID = "ratrixcam_20250101_110000_ef567890"
+
+
+def make_two_run_drive(root: Path, clips: dict[str, Path]) -> tuple[Path, Path]:
+    """A drive with two runs of one clip each; returns the two run folders."""
+    _ = add_run(root, clips, RUN_ID, ("10-00-00",))
+    _ = add_run(root, clips, SECOND_RUN_ID, ("11-00-00",), view="view2")
+    container = root / "ratrixcam_run_metadata"
+    return container / RUN_ID, container / SECOND_RUN_ID
+
+
+def test_root_sidecar_files_are_matching_regular_files_at_the_root_only(tmp_path):
+    for name in ("macstate_b.txt", "macstate_a.txt", "notes_root.txt", "ratrixcam_status.json", "stray.mp4", "leftover_listed_clips.csv"):
+        _ = (tmp_path / name).write_text(name)
+    (tmp_path / "macstate_folder.txt").mkdir()
+    _ = (tmp_path / "macstate_folder.txt" / "macstate_c.txt").write_text("deeper")
+
+    def names(patterns: list[str]) -> list[str]:
+        return [p.name for p in process_ratrixcam_output.root_sidecar_files(tmp_path, patterns)]
+
+    assert names(["macstate*.txt"]) == ["macstate_a.txt", "macstate_b.txt"]
+    assert names(["*"]) == ["macstate_a.txt", "macstate_b.txt", "notes_root.txt"]
+    assert names([""]) == [] and names([]) == []
+
+
+def test_compress_carries_root_sidecars_with_every_run_folder(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    folders = make_two_run_drive(root, clips)
+    _ = (root / SIDECAR).write_text("clock offset\n")
+    _ = (root / "notes_root.txt").write_text("not a sidecar\n")
+
+    result = run_wrapper(root, dest)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "root sidecar files: 1 file(s) placed into 2 run folder(s)\n" in result.stdout
+    for folder in folders:
+        carried = dest / "ratrixcam_run_metadata" / folder.name
+        assert (folder / SIDECAR).read_text() == (carried / SIDECAR).read_text() == "clock offset\n"
+        assert not (folder / "notes_root.txt").exists() and not (carried / "notes_root.txt").exists()
+    assert (root / SIDECAR).exists() and (root / "notes_root.txt").exists()
+
+
+def test_compress_keeps_a_differing_file_of_a_sidecar_s_name(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    folder, _ = make_two_run_drive(root, clips)
+    _ = (root / SIDECAR).write_text("new\n")
+    _ = (folder / SIDECAR).write_text("old\n")  # same size, different bytes
+
+    result = run_wrapper(root, dest)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert f"WARNING: {SIDECAR} already in {folder} with different content; not overwritten" in result.stdout
+    assert "root sidecar files: 0 file(s) placed into 2 run folder(s)" in result.stdout
+    assert (folder / SIDECAR).read_text() == "old\n"
+    assert (dest / "ratrixcam_run_metadata" / RUN_ID / SIDECAR).read_text() == "old\n"
+    assert (dest / "ratrixcam_run_metadata" / SECOND_RUN_ID / SIDECAR).read_text() == "new\n"
+
+
+def test_a_given_sidecar_pattern_replaces_the_default_and_an_empty_one_carries_nothing(tmp_path, clips):
+    root = tmp_path / "drive"
+    folder, _ = make_two_run_drive(root, clips)
+    _ = (root / SIDECAR).write_text("clock offset\n")
+    _ = (root / "oslog_a.txt").write_text("log\n")
+
+    nothing, given = tmp_path / "nothing", tmp_path / "given"
+    nothing.mkdir()
+    given.mkdir()
+    result = run_wrapper(root, nothing, extra_args=["--root_sidecars", ""])
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "root sidecar files: none" in result.stdout
+    assert not (folder / SIDECAR).exists()
+    assert not (nothing / "ratrixcam_run_metadata" / RUN_ID / SIDECAR).exists()
+
+    result = run_wrapper(root, given, extra_args=["--root_sidecars", "oslog*.txt"])
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert (given / "ratrixcam_run_metadata" / RUN_ID / "oslog_a.txt").exists()
+    assert not (given / "ratrixcam_run_metadata" / RUN_ID / SIDECAR).exists()
+
+
+def test_confirm_places_a_root_sidecar_that_arrived_after_compress(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    _ = make_drive(root, clips, times=("10-00-00",))
+    assert run_wrapper(root, dest).returncode == 0
+    _ = (root / SIDECAR).write_text("clock offset\n")
+
+    result = run_confirm(root, dest, extra_args=["--min_age_hours", "0"], write_leftovers="y")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "root sidecar files: 1 file(s) placed into 1 run folder(s) and their destination copies" in result.stdout
+    assert (root / "ratrixcam_run_metadata" / RUN_ID / SIDECAR).read_text() == "clock offset\n"
+    assert (dest / "ratrixcam_run_metadata" / RUN_ID / SIDECAR).read_text() == "clock offset\n"
+    assert "run folder verified byte for byte" in result.stdout
+    # without --delete it stays at the root, and the leftovers name it
+    assert (root / SIDECAR).exists() and f"root sidecar {SIDECAR}" not in result.stdout
+    assert SIDECAR in [r["path"] for r in read_rows(root / "leftover_unlisted_files.csv")]
+
+
+def test_confirm_delete_removes_a_root_sidecar_held_by_every_destination(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    folders = make_two_run_drive(root, clips)
+    assert run_wrapper(root, dest).returncode == 0
+    _ = (root / SIDECAR).write_text("clock offset\n")
+
+    result = run_confirm(root, dest, extra_args=["--min_age_hours", "0", "--no-decode", "--delete"], n_delete_prompts=4)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert f"root sidecar {SIDECAR} removed from the root: its copy is in every run folder's destination" in result.stdout
+    assert not (root / SIDECAR).exists()
+    for folder in folders:
+        assert not folder.exists()
+        assert (dest / "ratrixcam_run_metadata" / folder.name / SIDECAR).read_text() == "clock offset\n"
+
+
+def test_confirm_delete_keeps_a_root_sidecar_one_destination_does_not_hold(tmp_path, clips):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    dest.mkdir()
+    folders = make_two_run_drive(root, clips)
+    assert run_wrapper(root, dest).returncode == 0
+    _ = (root / SIDECAR).write_text("new\n")
+    other = dest / "ratrixcam_run_metadata" / SECOND_RUN_ID / SIDECAR
+    # never overwritten, so this destination lacks the root file's content
+    _ = other.write_text("old\n")
+
+    result = run_confirm(
+        root, dest, extra_args=["--min_age_hours", "0", "--no-decode", "--delete"],
+        n_delete_prompts=3, write_leftovers="y",
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert f"root sidecar {SIDECAR} kept: not verified in {SECOND_RUN_ID}'s destination" in result.stdout
+    assert (root / SIDECAR).read_text() == "new\n" and other.read_text() == "old\n"
+    # the second folder does not verify, so it stays
+    assert not folders[0].exists() and folders[1].exists()
+    assert SIDECAR in [r["path"] for r in read_rows(root / "leftover_unlisted_files.csv")]
+
+
+def test_confirm_delete_keeps_a_root_sidecar_when_no_run_folder_is_left(tmp_path):
+    root, dest = tmp_path / "drive", tmp_path / "dest"
+    (root / "ratrixcam_run_metadata").mkdir(parents=True)
+    dest.mkdir()
+    _ = (root / SIDECAR).write_text("clock offset\n")
+
+    result = run_confirm(root, dest, extra_args=["--delete"], write_leftovers="y")
+    assert f"root sidecar {SIDECAR} kept: no run folder on this drive" in result.stdout
+    assert (root / SIDECAR).exists()
+    assert [r["path"] for r in read_rows(root / "leftover_unlisted_files.csv")] == [SIDECAR]
