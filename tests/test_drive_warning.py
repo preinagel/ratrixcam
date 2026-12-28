@@ -326,6 +326,31 @@ def test_without_a_rate_the_hard_stop_uses_the_assumed_one(monkeypatch):
     assert io.temp_drive_stop_reason(two_cameras(), None) is not None
 
 
+def test_one_byte_under_the_threshold_is_a_hard_stop(monkeypatch):
+    limit = io.TEMP_STOP_CLIP_LENGTHS * 60 * 10_000_000
+    temp_free(monkeypatch, limit)
+    assert io.temp_drive_stop_reason(two_cameras(), 10e6) is None
+    temp_free(monkeypatch, limit - 1)
+    assert io.temp_drive_stop_reason(two_cameras(), 10e6) == "temp drive nearly full: 1.8 GB free, ~3 min of recording left"
+
+
+def test_a_full_temp_drive_is_a_hard_stop_at_any_rate(monkeypatch):
+    temp_free(monkeypatch, 0)
+    assert io.temp_drive_stop_reason(two_cameras(), 1.0) == "temp drive nearly full: 0.0 MB free, ~0 min of recording left"
+
+
+@pytest.mark.xfail(
+    reason="seconds_until_full divides by the rate, so a rate of 0 raises; the launcher never passes one, "
+    + "since StatusWriter.rate gives None instead",
+    raises=ZeroDivisionError,
+    strict=True,
+)
+def test_a_rate_of_zero_is_not_a_hard_stop(monkeypatch):
+    """A drive that nothing is written to does not fill."""
+    temp_free(monkeypatch, 10**12)
+    assert io.temp_drive_stop_reason(two_cameras(), 0.0) is None
+
+
 def recording_state(tmp_path):
     """A state with the cameras running and a real config and status writer."""
     from datetime import datetime

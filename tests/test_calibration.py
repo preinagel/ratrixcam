@@ -20,6 +20,7 @@ from ratrixcam_utils import (
     calibration_mismatches,
     calibration_path,
     load_calibration,
+    usb_ids_unread,
 )
 
 if TYPE_CHECKING:  # the real module for the checker; at run time the suite skips without OpenCV
@@ -331,6 +332,93 @@ def test_a_camera_that_is_not_the_one_calibrated_on_its_port_is_named():
     assert calibration_mismatches(calibration, [on_port(0), usb_unread]) == []
     # and one calibrated while the USB report failed records no identity
     assert not an_entry(usb_name="", unique_id="0x011420000c456366").records_identity()
+
+
+def built_in(index: int) -> CameraInventoryEntry:
+    """The inventory's entry for a built-in camera at this index: no USB location, no ids."""
+    return on_port(index).model_copy(
+        update={"location": None, "vendor": None, "product": None, "usb_name": "", "name": "FaceTime HD Camera", "unique_id": "F00D"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "unread"),
+    [
+        ({}, False),
+        ({"vendor": None}, True),
+        ({"product": None}, True),
+        ({"usb_name": ""}, False),  # both ids are there: the name does not count
+        ({"vendor": None, "product": None, "location": None}, False),  # not a USB camera
+    ],
+)
+def test_ids_are_unread_only_for_a_usb_camera_that_lacks_one(changes: dict[str, object], unread: bool):
+    assert usb_ids_unread(on_port(0).model_copy(update=changes)) is unread
+
+
+def test_one_id_alone_is_no_identity():
+    assert not an_entry(vendor=0x0C45).records_identity()
+    assert not an_entry(product=0x6366).records_identity()
+    assert an_entry(vendor=0, product=0).records_identity()  # an id of 0 is an id
+
+
+def test_a_built_in_camera_at_a_calibrated_index_is_a_mismatch():
+    """It has no ids because it is no USB camera, not because the USB report failed."""
+    assert calibration_mismatches(calibrated_with(on_port(0)), [built_in(0), on_port(1)]) == [
+        "camera 1 (index 0): calibrated with 'USB 2.0 Camera' (0x0c45:0x6366), now no USB name (-:-)"
+    ]
+
+
+def test_two_cameras_of_one_kind_that_changed_places_are_not_noticed():
+    """Undetectable by design: the check compares kinds (ids and USB name), and a Unique ID is
+    the port's location and the kind's ids, so it stays with the port. Only the serial
+    numbers move with the cameras, and a calibration does not record them."""
+    first, second = on_port(0).model_copy(update={"serial": "A"}), on_port(1).model_copy(update={"serial": "B"})
+    swapped = [first.model_copy(update={"serial": "B"}), second.model_copy(update={"serial": "A"})]
+    assert calibration_mismatches(calibrated_with(first, second), swapped) == []
+
+
+def test_two_cameras_of_different_kinds_that_changed_places_are_both_named():
+    calibration = calibrated_with(on_port(0), on_port(1, product=0x6369))
+    messages = calibration_mismatches(calibration, [on_port(0, product=0x6369), on_port(1)])
+    assert [m.split(":")[0] for m in messages] == ["camera 1 (index 0)", "camera 2 (index 1)"]
+
+
+def test_only_the_indices_of_the_calibration_are_compared():
+    calibration = calibrated_with(on_port(1))
+    assert calibration_mismatches(calibration, [on_port(0, product=0x6369), on_port(1), on_port(2, product=0x6369)]) == []
+    assert calibration_mismatches(calibration, []) == [
+        "camera 2 (index 1): calibrated with 'USB 2.0 Camera' (0x0c45:0x6366), now no camera"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("calibrated", "inventory", "goes_on", "said"),
+    [
+        ([on_port(0)], [on_port(0)], True, ""),
+        ([on_port(0)], [on_port(0, product=0x6369)], False, "ERROR: camera 1 (index 0): calibrated with"),
+        ([on_port(0)], [], False, "now no camera"),
+        ([on_port(0)], None, True, "WARNING: the camera inventory could not be read"),
+        # one camera without ids: the USB report cannot be trusted for the
+        # others either, so the mismatch at index 0 is not reported
+        (
+            [on_port(0)], [on_port(0, product=0x6369), on_port(1).model_copy(update={"vendor": None})], True,
+            "WARNING: the USB report could not be read",
+        ),
+        ([built_in(0)], [on_port(0)], True, "WARNING: the calibration file records no camera identities"),
+    ],
+)
+def test_the_launcher_refuses_only_a_camera_known_to_be_another(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    calibrated: list[CameraInventoryEntry], inventory: list[CameraInventoryEntry] | None, goes_on: bool, said: str,
+):
+    pytest.importorskip("ratrixcam_IO")  # needs Tk
+    import ratrixcam_IO
+
+    monkeypatch.setattr(ratrixcam_IO, "read_camera_inventory", lambda: inventory)
+    assert ratrixcam_IO.calibration_cameras_present(calibrated_with(*calibrated)) is goes_on
+    out = capsys.readouterr().out
+    assert said in out if said else out == ""
+    assert ("recalibrate (ratrixcam_calibrate.py) or restore the camera, then launch again" in out) is not goes_on
 
 
 def test_the_launcher_keeps_the_calibration_with_the_config_copy(tmp_path: Path):

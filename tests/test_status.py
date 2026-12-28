@@ -18,7 +18,7 @@ sys.path.insert(0, str(VIDEOPROC_DIR.parent))
 import ratrixcam_status  # noqa: E402
 from ratrixcam_manifest import write_row  # noqa: E402
 from ratrixcam_naming import STATUS_FILENAME, manifest_filename, temp_manifests_dir  # noqa: E402
-from ratrixcam_status import StatusWriter, WriteRateEstimate, percentile  # noqa: E402
+from ratrixcam_status import StatusWriter, WriteRateEstimate, WriteRates, percentile  # noqa: E402
 from ratrixcam_utils import CameraConfig, write_rate  # noqa: E402
 from test_run_metadata import Usage, make_config  # noqa: E402
 
@@ -503,6 +503,66 @@ def test_a_rig_with_every_camera_offline_has_rates_of_zero_and_no_projection(tmp
         for key in ("seconds_until_full", "seconds_until_full_average", "seconds_until_full_conservative"):
             assert drive[key] is None
     assert w.rate is None  # the launcher then projects at the assumed rate instead of dividing by 0
+
+
+def test_the_rate_in_use_is_the_average_unless_the_conservative_one_is_named():
+    assert WriteRates(False, 5.0, 5.0, "assumed", ()).rate == 5.0
+    assert WriteRates(True, 1.0, 2.0, "average", ()).rate == 1.0
+    assert WriteRates(True, 1.0, 2.0, "conservative", ()).rate == 2.0
+    # the name decides, not which of the two is larger
+    assert WriteRates(True, 2.0, 1.0, "conservative", ()).rate == 1.0
+
+
+def test_every_camera_offline_and_the_save_drive_gone_still_gives_no_rate(tmp_path: Path):
+    w = writer(tmp_path)  # one camera
+    list_clip(w, 1, 6 * MB)
+    run_time(w, 100)
+    assert w.rate == 6 * MB / 60
+    shutil.rmtree(w.config.save_path)
+    run_time(w, 2 * 3600)
+    status = snap(w, True)
+    assert status["write_rate"]["in_use"] == "conservative"
+    assert status["write_rate"]["offline_cameras"] == [CAMERA]
+    assert status["temp_drive"]["found"] is True and status["temp_drive"]["seconds_until_full"] is None
+    assert w.rate is None
+
+
+def test_clips_listed_out_of_order_count_like_clips_in_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    w = writer(tmp_path)
+    save_free(monkeypatch, 10**12)
+    for index, size in ((3, 9 * MB), (1, 3 * MB), (2, 6 * MB)):
+        list_clip(w, index, size)
+    run_time(w, 3 * 60 + 13 + 1)
+    assert w.rate == 18 * MB / 180
+    assert w.write_rate.camera_recorded_until[CAMERA] == STARTED + timedelta(seconds=180)  # the newest, not the last listed
+    assert w.write_rate.offline_s[CAMERA] == 0
+
+
+# clips 1, 40 and 80 are never more than an hour apart; 1 and 80 alone are
+@pytest.mark.parametrize(
+    "order",
+    [
+        (1, 40, 80),
+        pytest.param(
+            (1, 80, 40),
+            marks=pytest.mark.xfail(
+                reason="_check_manifests adds the hour or more before a clip to offline_s and never takes it back "
+                + "when a clip from within that time is found after it: the average rate comes out too high",
+                strict=True,
+            ),
+        ),
+    ],
+)
+def test_a_clip_found_late_shows_that_the_camera_was_not_away(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[int, ...]):
+    w = writer(tmp_path)
+    save_free(monkeypatch, 10**12)
+    for index in order:
+        list_clip(w, index, 6 * MB)
+    run_time(w, 80 * 60 + 13 + 1)
+    rate = w.rate
+    assert len(w.write_rate.found[CAMERA]) == 3
+    assert w.write_rate.offline_s[CAMERA] == 0
+    assert rate == 18 * MB / (80 * 60)
 
 
 def test_before_the_rig_is_measured_no_camera_is_offline(tmp_path: Path):

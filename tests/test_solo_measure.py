@@ -3,6 +3,7 @@ a time, a failed one left out, the result handed to the servers as their calibra
 the ways it is skipped. No test opens a device."""
 
 import multiprocessing
+import sys
 import time
 from multiprocessing.synchronize import Event
 from pathlib import Path
@@ -241,6 +242,46 @@ def test_the_launcher_flag_parses():
     parser = io.launch_parser()
     assert vars(parser.parse_args(["-c", "x.json"]))["no_solo_measure"] is False
     assert vars(parser.parse_args(["-c", "x.json", "--no_solo_measure"]))["no_solo_measure"] is True
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["-c", "x.json"], ("x.json", None, False)),
+        (["--config", "x.json", "--calibration", "k.json"], ("x.json", "k.json", False)),
+        (["--no_solo_measure", "-k", "k.json", "-c", "a folder/x.json"], ("a folder/x.json", "k.json", True)),
+    ],
+)
+def test_the_launcher_command_line_is_read_in_its_short_and_long_forms(args: list[str], expected: tuple[str, str | None, bool]):
+    parsed = cast("dict[str, object]", vars(io.launch_parser().parse_args(args)))
+    config, calibration, no_solo_measure = expected
+    assert parsed == {"config": config, "calibration": calibration, "no_solo_measure": no_solo_measure}
+
+
+@pytest.mark.parametrize("args", [[], ["--no_solo_measure"], ["-c"], ["-c", "x.json", "--no_solo_measure", "yes"]])
+def test_an_incomplete_launcher_command_line_is_refused(args: list[str], capsys: pytest.CaptureFixture[str]):
+    with pytest.raises(SystemExit) as refused:
+        _ = io.launch_parser().parse_args(args)
+    assert refused.value.code == 2 and "usage:" in capsys.readouterr().err
+
+
+def test_a_camera_is_released_when_its_measurement_raises(tmp_path: Path):
+    rig = Rig()
+
+    def fails(_capture: "cv2.VideoCapture", _seconds: float) -> "Measured | None":
+        raise RuntimeError("the device is gone")
+
+    with pytest.raises(RuntimeError, match="the device is gone"):
+        _ = multi.measure_cameras_alone(rig_config(tmp_path, 2), rig.open, fails)
+    assert rig.events == ["open 0", "release 0"]
+
+
+def test_without_an_inventory_nothing_is_measured(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.setattr(sys.modules[__name__], "inventory_of", lambda _n: None)  # what launch() hands the supervisor
+    assert launch(monkeypatch, tmp_path, a_calibration()) == (0, None)
+    out = capsys.readouterr().out
+    assert "WARNING: the camera inventory could not be read" in out
+    assert "WARNING: the cameras are not measured alone" in out
 
 
 @pytest.mark.parametrize("solo_measure", [True, False])

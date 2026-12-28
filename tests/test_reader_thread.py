@@ -5,7 +5,7 @@ interface without the thread."""
 import threading
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 
 import numpy as np
 import numpy.typing as npt
@@ -131,6 +131,49 @@ def test_stop_ends_the_thread():
     reads = fake.reads
     time.sleep(3 * GatedCapture.WAIT)
     assert fake.reads == reads  # the capture is left alone
+
+
+class RaisingCapture(GatedCapture):
+    """A camera whose read raises once its frames are used up."""
+
+    @override
+    def read(self) -> tuple[bool, npt.NDArray[np.uint8] | None]:
+        if self.n >= len(self.gates):
+            raise RuntimeError("the device is gone")
+        return super().read()
+
+
+def test_a_read_that_raises_ends_the_thread_with_the_reason_and_keeps_the_frames():
+    fake = RaisingCapture(2)
+    fake.release_all()
+    reader = server.FrameReader(as_capture(fake), "cam")
+    assert reader.failure is None
+    reader.start()
+    wait_until(lambda: not reader.alive)
+    assert reader.failure == "RuntimeError: the device is gone"
+    # what was read before it is still handed out
+    assert [value(reader.get(timeout=0.01)) for _ in range(2)] == [0, 1]
+    assert reader.get(timeout=0.01) is None
+    reader.stop()  # nothing left to end
+
+
+def test_a_reader_never_started_can_be_stopped():
+    fake = GatedCapture(1)
+    reader = server.FrameReader(as_capture(fake), "cam")
+    reader.stop()
+    assert not reader.alive and reader.failure is None and fake.reads == 0
+
+
+def test_the_direct_reader_is_alive_between_start_and_stop_and_lets_an_error_through():
+    reader = server.DirectReader(as_capture(RaisingCapture(0)), "cam")
+    assert not reader.alive
+    reader.start()
+    assert reader.alive
+    with pytest.raises(RuntimeError, match="the device is gone"):
+        _ = reader.get(timeout=1.0)
+    assert reader.failure is None
+    reader.stop()
+    assert not reader.alive
 
 
 def test_the_direct_reader_gives_what_grab_frame_gives(monkeypatch: pytest.MonkeyPatch):

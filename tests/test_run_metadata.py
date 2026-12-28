@@ -1155,6 +1155,95 @@ def test_by_hand_the_manifest_rows_an_earlier_cleanup_added_are_not_added_again(
     assert not temp.exists()
 
 
+def test_by_hand_a_config_that_does_not_load_ends_it_before_temp_is_looked_at(tmp_path, capsys):
+    absent = tmp_path / "absent.json"
+    assert main(["-c", str(absent), "--yes"]) == 1
+    assert capsys.readouterr().out == f"ERROR: cannot read the config file {absent}: No such file or directory\n"
+
+    run, temp = start_run_with_a_still(tmp_path)
+    before = sorted(temp.rglob("*"))
+    _ = Path(run.config_path).write_text("{}")
+    _ = capsys.readouterr()
+    assert main(["-c", str(run.config_path), "--yes"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith(f"Error loading settings from {run.config_path}:\n") and "Run to collect" not in out
+    assert sorted(temp.rglob("*")) == before
+
+
+def test_by_hand_without_a_temp_folder_there_is_nothing_to_collect(tmp_path, capsys):
+    config, config_path = make_config(tmp_path)
+    shutil.rmtree(config.temp_path)
+    assert main(["-c", str(config_path), "--yes"]) == 1
+    assert f"ERROR: no terminal log in {config.temp_path}: nothing to collect" in capsys.readouterr().out
+    assert not Path(config.temp_path).exists()
+
+
+@pytest.mark.parametrize("name", ["terminal_ratrixcam_renamed.log", "terminal_ratrixcam_20261399_030405_abcdef01.log"])
+def test_by_hand_a_log_without_a_start_time_in_its_name_is_refused(tmp_path, capsys, name):
+    run, temp = start_run_with_a_still(tmp_path)
+    _ = run.log_path.rename(temp / name)
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 1
+
+    assert f"ERROR: {name} is not named like a run's terminal log: " in capsys.readouterr().out
+    assert (temp / name).read_text() == "fake terminal log\n" and (temp / "Screenshot.png").exists()
+
+
+def test_a_run_id_gives_the_start_time_unless_one_is_given(tmp_path):
+    config, config_path = make_config(tmp_path)
+    run_id = "ratrixcam_20260102_030405_abcdef01"
+    run = RunMetadata(config, config_path, run_id=run_id)
+    assert run.run_id == run_id and run.started == datetime(2026, 1, 2, 3, 4, 5)
+    later = datetime(2026, 1, 2, 3, 4, 6)
+    run = RunMetadata(config, config_path, started=later, run_id=run_id)
+    assert run.run_id == run_id and run.started == later
+    with pytest.raises(ValueError, match="no start time in the run id renamed"):
+        _ = RunMetadata(config, config_path, run_id="renamed")
+
+
+@pytest.mark.parametrize("answer", ["y", "Y", " y "])
+def test_by_hand_a_yes_typed_at_the_question_collects(tmp_path, monkeypatch, answer):
+    run, temp = start_run_with_a_still(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _prompt: answer)
+
+    assert main(["-c", str(run.config_path)]) == 0
+
+    assert (run.run_dir / "Screenshot.png").exists() and not temp.exists()
+
+
+def test_by_hand_no_terminal_to_answer_from_does_nothing(tmp_path, monkeypatch, capsys):
+    run, temp = start_run_with_a_still(tmp_path)
+
+    def no_terminal(_prompt: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_terminal)
+    assert main(["-c", str(run.config_path)]) == 0
+    assert capsys.readouterr().out.endswith("Nothing done\n")
+    assert (temp / "Screenshot.png").exists()
+
+
+def test_by_hand_a_run_that_stays_in_temp_is_exit_code_one(tmp_path, capsys):
+    run, _ = start_run_with_a_still(tmp_path)
+    shutil.rmtree(run.config.save_path)  # the drive is not there
+
+    assert main(["-c", str(run.config_path), "--yes"]) == 1
+
+    assert "save folder not found; left in <temp>/" in capsys.readouterr().out
+    assert (run.temp_run_dir / "Screenshot.png").exists()
+
+
+def test_an_empty_extract_left_by_an_earlier_cleanup_is_made_again(tmp_path, monkeypatch, system_log_commands):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    run, _ = start_run_with_a_still(tmp_path)
+    _ = (run.temp_run_dir / system_log_name(run)).write_text("")
+
+    run.collect_at_shutdown()
+
+    assert (run.run_dir / system_log_name(run)).read_text() == SYSTEM_LOG_TEXT
+    assert len(system_log_commands) == 1
+
+
 def test_by_hand_anything_but_yes_does_nothing(tmp_path, monkeypatch, capsys):
     run, temp = start_run_with_a_still(tmp_path)
     before = sorted(temp.rglob("*"))

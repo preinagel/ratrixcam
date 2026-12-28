@@ -266,6 +266,58 @@ def test_frame_times_go_beside_the_clip_one_line_per_frame(tmp_path: object):
     assert lines[4].split(",")[1].endswith(".256789")  # the arrival to the microsecond
 
 
+def test_the_mean_is_rounded_to_a_decimal_and_the_dropped_count_written_whole(tmp_path: object):
+    path = os.path.join(str(tmp_path), "x_frames.csv")
+    times = server.FrameTimes(path)
+    # a black frame's mean is 0.0, not an empty field
+    for n, (y_mean, dropped) in enumerate(((0.0, 0), (0.04, 1), (99.96, 30), (254.96, 1234567), (None, 1234567))):
+        times.add(n, 1763550000.0 + n, 0.03, 0.002, y_mean=y_mean, dropped=dropped)
+    times.close()
+    with open(path) as f:
+        fields = [line.split(",") for line in f.read().splitlines()[1:]]
+    assert [row[5:] for row in fields] == [
+        ["0.0", "0"], ["0.0", "1"], ["100.0", "30"], ["255.0", "1234567"], ["", "1234567"],
+    ]
+
+
+# ------------------------------------------------- StallEpisodes at the edges of its window and limit
+
+def test_an_episode_opens_past_the_limit_not_at_it():
+    episodes = server.StallEpisodes("cam", 30.0)
+    assert episodes.limit == 90  # a tenth of the 900 frames due in 30 s
+    assert episodes.fillers(90, 1000.0) is None
+    opening = episodes.fillers(1, 1000.0 + 1 / 30)  # the next slot of the same hole
+    assert opening is not None and "91 lost in the last 30 s in 1 holes" in opening
+
+
+def test_fillers_leave_the_window_once_it_has_passed_since_the_last_of_them():
+    episodes = server.StallEpisodes("cam", 30.0)
+    assert episodes.fillers(60, 1000.0) is None
+    assert episodes.fillers(60, 1030.0) is None  # exactly the window later: the first 60 are out
+    # a call counts whole until its last filler is out, even though the first
+    # ones of this hole (from 1028 s) are older than the window at 1059.5 s
+    opening = episodes.fillers(60, 1059.5)
+    assert opening is not None and "120 lost in the last 30 s in 2 holes" in opening
+
+
+def test_a_tick_without_an_episode_says_nothing():
+    episodes = server.StallEpisodes("cam", 30.0)
+    assert episodes.tick(1000.0) is None  # before any filler
+    assert episodes.fillers(60, 1000.0) is None
+    assert episodes.tick(2000.0) is None  # fillers, but too few for an episode
+
+
+def test_an_episode_is_over_exactly_a_window_after_its_last_filler_and_the_next_starts_from_nothing():
+    episodes = server.StallEpisodes("cam", 30.0)
+    assert episodes.fillers(120, 1000.0) is not None
+    assert episodes.tick(1029.9) is None
+    assert episodes.tick(1030.0) == "Cam_server: camera cam stall episode over: 120 frames lost over 4.0 s in 1 holes"
+    assert episodes.fillers(91, 1100.0) is not None
+    assert episodes.fillers(30, 1105.0) is None  # said already
+    # its own fillers, holes and start: none of the first episode's
+    assert episodes.tick(1135.0) == "Cam_server: camera cam stall episode over: 121 frames lost over 8.0 s in 2 holes"
+
+
 def test_a_frame_time_file_that_cannot_be_opened_is_reported_and_skipped(tmp_path: object, capsys: pytest.CaptureFixture[str]):
     times = server.FrameTimes(os.path.join(str(tmp_path), "no_such_folder", "x_frames.csv"))
     times.add(0, 1763550000.0, 0.03, 0.002)  # nothing to write to, nothing raised
