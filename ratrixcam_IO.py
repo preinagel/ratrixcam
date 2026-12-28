@@ -100,10 +100,12 @@ def calibration_cameras_present(calibration: Calibration) -> bool:
     return not mismatches
 
 
-def run_without_handlers(config: Config, stop_event: Event, abort_event: Event, calibration: Calibration | None = None):
+def run_without_handlers(
+    config: Config, stop_event: Event, abort_event: Event, calibration: Calibration | None = None, solo_measure: bool = True
+):
     _ = signal.signal(signal.SIGINT, signal.SIG_IGN)
     _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    ratrixcam_multi.run(config, stop_event, abort_event, calibration)
+    ratrixcam_multi.run(config, stop_event, abort_event, calibration, solo_measure=solo_measure)
 
 
 def time_left_text(seconds: float) -> str:
@@ -584,6 +586,21 @@ def graceful_shutdown(state: State, stop_event: Event, abort_event: Event):
     sys.exit(0)
 
 
+def launch_parser() -> argparse.ArgumentParser:
+    """The launcher's command line."""
+    parser = argparse.ArgumentParser(description="ratrixcam", add_help=False)
+    _ = parser.add_argument("-c", "--config", type=str, required=True)
+    _ = parser.add_argument(
+        "-k", "--calibration", type=str, default=None,
+        help="the cameras' frame-rate calibration file, written by ratrixcam_calibrate.py; by default the one beside the config",
+    )
+    _ = parser.add_argument(
+        "--no_solo_measure", action="store_true",
+        help="launch without measuring each camera alone first; the rate each camera reports is then measured while the others stream",
+    )
+    return parser
+
+
 # END FUNCTION DEFS
 # ------------------------------------------------------------------------
 def main():
@@ -616,15 +633,10 @@ def main():
     _ = signal.signal(signal.SIGINT, int_handler)
     _ = signal.signal(signal.SIGTERM, term_handler)
 
-    parser = argparse.ArgumentParser(description="ratrixcam", add_help=False)
-    _ = parser.add_argument("-c", "--config", type=str, required=True)
-    _ = parser.add_argument(
-        "-k", "--calibration", type=str, default=None,
-        help="the cameras' frame-rate calibration file, written by ratrixcam_calibrate.py; by default the one beside the config",
-    )
-    args = vars(parser.parse_args())
+    args = vars(launch_parser().parse_args())
     config_path: str = args["config"]  # pyright: ignore[reportAny]  # argparse hands back Any
     calibration_file: str = args["calibration"] or calibration_path(config_path)
+    solo_measure: bool = not args["no_solo_measure"]
 
     if not os.path.isfile(config_path):
         print(f"ERROR: config file not found: {config_path}")
@@ -674,7 +686,7 @@ def main():
 
     bgcolor = "#3b0a0a"
 
-    state.camera_process = Process(target=run_without_handlers, args=(config, stop_event, abort_event, calibration))
+    state.camera_process = Process(target=run_without_handlers, args=(config, stop_event, abort_event, calibration, solo_measure))
     state.camera_process.start()
     state.run_metadata.record_start()
 

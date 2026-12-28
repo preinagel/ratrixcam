@@ -4,18 +4,23 @@ import os
 import shutil
 import signal
 import time
+from collections.abc import Callable
 from datetime import datetime
 from multiprocessing import Process
 from multiprocessing.synchronize import Event
 from threading import Thread
 from types import FrameType
 
+import cv2
+
 import ratrixcam_server
-from ratrixcam_naming import camera_name, still_path
+from ratrixcam_naming import camera_name, code_version, still_path
+from ratrixcam_server import Measured, measure_camera
 from ratrixcam_utils import (
     BLANK_IMAGE,
     CAMERA_LAUNCH_PAUSE,
     Calibration,
+    CameraCalibration,
     Config,
     count_video_devices,
     ensure_dir_exists,
@@ -42,6 +47,84 @@ SUPERVISOR_PASS = 1  # seconds between passes of the loop that counts the camera
 # warm-up.
 CAMERA_RELAUNCH_DELAY = 5
 
+# The measurement of each camera by itself before the launch, made when no
+# calibration file is in use: measured while the others stream, a camera
+# throttled by a shared USB link reports the throttled rate as its own
+# (GitHub #64).
+# Seconds the camera streams before its measurement, as the server's warm-up.
+SOLO_DISCARD_S = 3.0
+# Seconds it is then measured for: a rate good to a sixth of a frame per second.
+SOLO_MEASURE_S = 6.0
+# Seconds per camera in all, with the open and the release; for the terminal.
+SOLO_TOTAL_S = 10
+
+
+def measure_cameras_alone(
+    config: Config,
+    open_capture: Callable[[int], cv2.VideoCapture] = cv2.VideoCapture,
+    measure: Callable[[cv2.VideoCapture, float], Measured | None] = measure_camera,
+) -> Calibration | None:
+    """The rate each configured camera delivers while no other streams: each is opened in
+    index order in its requested mode, streams for SOLO_DISCARD_S, is measured for
+    SOLO_MEASURE_S and released before the next is opened. A camera that fails is left out
+    after a WARNING, and its server measures it at launch; None, after a WARNING, when every
+    camera failed. No camera may be streaming, and camera k must be index k: the caller
+    checks. open_capture and measure can be replaced so that no device is needed."""
+    entries: list[CameraCalibration] = []
+    for index, camera in enumerate(config.cameras):
+        name = camera_name(config.subject_prefix, camera.subjID, camera.view)
+        width, height, fps = camera.width or config.default_width, camera.height or config.default_height, camera.fps or config.default_fps
+        capture = open_capture(index)
+        try:
+            _ = capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            _ = capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            _ = capture.set(cv2.CAP_PROP_FPS, fps)
+            if not capture.isOpened():
+                print(f"WARNING: camera {name} not measured alone: did not open at index {index}")
+                continue
+            if measure(capture, SOLO_DISCARD_S) is None:
+                print(f"WARNING: camera {name} not measured alone: delivered no frames")
+                continue
+            started = time.monotonic()
+            measured = measure(capture, SOLO_MEASURE_S)
+            seconds = time.monotonic() - started
+        finally:
+            capture.release()
+        if measured is None or measured.frames < 2:  # one frame gives no rate
+            frames = measured.frames if measured is not None else 0
+            print(f"WARNING: camera {name} not measured alone: delivered {frames} frame(s) in its measurement")
+            continue
+        print(
+            f"Solo measurement: camera {name} {measured.rate:.2f} fps (uncertainty {measured.uncertainty:.2f}) "
+            + f"at {measured.width}x{measured.height}"
+        )
+        entries.append(
+            CameraCalibration(
+                index=index,
+                name=name,
+                position=camera.position,
+                requested_width=width,
+                requested_height=height,
+                requested_fps=fps,
+                width=measured.width,
+                height=measured.height,
+                rate=measured.rate,
+                uncertainty=measured.uncertainty,
+                frames=measured.frames,
+                seconds=seconds,
+                gaps=measured.gaps,
+            )
+        )
+    if not entries:
+        print("WARNING: no camera could be measured alone; each camera's rate is measured as it starts")
+        return None
+    return Calibration(
+        calibrated=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        code_version=code_version(),
+        config_file="",  # a Config does not hold its file's name
+        cameras=entries,
+    )
+
 
 def run_without_handlers(
     config: Config, camera_idx: int, stop_event: Event, abort_event: Event | None = None, calibration: Calibration | None = None
@@ -53,11 +136,19 @@ def run_without_handlers(
 
 # Main loop: every SUPERVISOR_PASS seconds, count the cameras and restart any camera process that
 # is not running, once its CAMERA_RELAUNCH_DELAY has passed
-def run(config: Config, stop_event: Event, abort_event: Event | None = None, calibration: Calibration | None = None):
+def run(
+    config: Config,
+    stop_event: Event,
+    abort_event: Event | None = None,
+    calibration: Calibration | None = None,
+    solo_measure: bool = True,
+):
     """abort_event, when given and set by the launcher, tells each camera server at its own
     shutdown to leave its last clip and its pending transfers in temp instead of waiting
     for the drive; it is passed straight through to the servers, as is calibration, the
-    cameras' measured frame rates."""
+    cameras' measured frame rates. Without a calibration each camera is first measured by
+    itself (measure_cameras_alone) and the result serves as one, unless solo_measure is
+    False."""
     print("Settings successfully loaded")
 
     stills_folder = stills_dir(config.temp_path)
@@ -82,9 +173,25 @@ def run(config: Config, stop_event: Event, abort_event: Event | None = None, cal
         for line in inventory_lines(inventory):
             print(line)
 
+    num_cameras = len(config.cameras)
+    if calibration is None and solo_measure:
+        # index k is camera k only while the system lists exactly the configured
+        # cameras (GitHub #66): with another count a rate could be taken from
+        # one camera and used for another
+        if inventory is not None and len(inventory) == num_cameras:
+            print(
+                f"Measuring each camera alone before the launch (about {num_cameras * SOLO_TOTAL_S} s); "
+                + "launch with --no_solo_measure to skip"
+            )
+            calibration = measure_cameras_alone(config)
+        else:
+            print(
+                f"WARNING: the cameras are not measured alone: the inventory does not list exactly the {num_cameras} configured; "
+                + "each camera's rate is measured as it starts"
+            )
+
     print("Multicam: Starting cameras...")
 
-    num_cameras = len(config.cameras)
     print('Expecting ',num_cameras,'cameras based on config file...')
 
     camera_processes: list[Process | None] = [None for _ in range(num_cameras)]
