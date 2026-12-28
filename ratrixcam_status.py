@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal, NamedTuple
 
 from ratrixcam_manifest import format_time
 from ratrixcam_naming import STATUS_FILENAME, VIDEO_EXT, camera_name, frame_times_filename, manifest_filename, temp_manifests_dir, temp_run_metadata_dir
@@ -36,6 +37,21 @@ CLIP_SETTLE_S = 13
 # a clip in temp modified this recently counts as open: well over the time
 # between a writer's flushes to the file, and well under CLIP_SETTLE_S
 OPEN_CLIP_WINDOW_S = 5
+
+
+class WriteRates(NamedTuple):
+    """The rig's write rates at one moment, in bytes per second. Until the rig is measured
+    both are the assumed rate."""
+
+    measured: bool
+    average: float
+    conservative: float
+    in_use: Literal["assumed", "average", "conservative"]
+
+    @property
+    def rate(self) -> float:
+        """The rate in use."""
+        return self.conservative if self.in_use == "conservative" else self.average
 
 
 class WriteRateEstimate:
@@ -84,17 +100,22 @@ class WriteRateEstimate:
         it cannot be queried): the assumed rate until the rig is measured; then the average
         rate while the save drive has more than CONSERVATIVE_BELOW_S left at it, else the
         conservative rate."""
+        return self.rates(save_free_bytes).rate
+
+    def rates(self, save_free_bytes: int | None) -> WriteRates:
+        """Both rates, and which of them rate() uses for this free space."""
         with self._lock:
             self._check_manifests()
             if not self.measured():
-                return write_rate(len(self.names))
+                assumed = write_rate(len(self.names))
+                return WriteRates(False, assumed, assumed, "assumed")
             average, conservative = self.average_rate(), self.conservative_rate()
             if not self._announced:
                 self._announced = True
                 print(f"Write rate measured from the run's clips: {average / 1e6:.2f} MB/s for the rig")
             if save_free_bytes is not None and seconds_until_full(save_free_bytes, average) > CONSERVATIVE_BELOW_S:
-                return average
-            return conservative
+                return WriteRates(True, average, conservative, "average")
+            return WriteRates(True, average, conservative, "conservative")
 
     def _check_manifests(self) -> None:
         """Once per clip length: look for every listed clip that is not in the inventory yet
@@ -228,24 +249,29 @@ class StatusWriter:
         """The rig's write rate now, for every projection: measured from the run's clips once
         every camera has one, conservative once the save drive has less than a day left
         (WriteRateEstimate)."""
+        return self.rates.rate
+
+    @property
+    def rates(self) -> WriteRates:
+        """Both write rates now, and which of them the projections use."""
         try:
             save_free = shutil.disk_usage(self.config.save_path).free
         except OSError:
             save_free = None
-        return self.write_rate.rate(save_free)
+        return self.write_rate.rates(save_free)
 
     def snapshot(self, cameras_alive: bool) -> dict[str, object]:
         """The file's content now, every field present."""
-        rate = self.rate
-        save = self._drive(self.config.save_path, rate)
-        temp = self._drive(self.config.temp_path, rate)
+        rates = self.rates
+        save = self._drive(self.config.save_path, rates)
+        temp = self._drive(self.config.temp_path, rates)
         clips, largest, recent = self._clips_in_temp()
         if save["found"]:
             reason = self._probe()
             free = save["free_bytes"]
             # the largest clip in temp may still be growing, so never less than
             # one camera's share of the rig's rate over a clip length
-            clip = max(largest, rate / len(self.write_rate.names) * self.config.time_slice)
+            clip = max(largest, rates.rate / len(self.write_rate.names) * self.config.time_slice)
             accepting = reason is None and isinstance(free, int) and free >= clip * self._space_factor()
         else:
             accepting = False
@@ -268,6 +294,12 @@ class StatusWriter:
                 "message": self.message,
                 "machine_name": self.config.machine_name or platform.node(),
             },
+            "write_rate": {
+                "measured": rates.measured,
+                "average_bytes_per_s": rates.average,
+                "conservative_bytes_per_s": rates.conservative,
+                "in_use": rates.in_use,
+            },
             "save_drive": save,
             "temp_drive": temp,
         }
@@ -282,20 +314,35 @@ class StatusWriter:
             self._probe_time = now
         return self._probe_reason
 
-    def _drive(self, path: str, rate: float) -> dict[str, object]:
+    def _drive(self, path: str, rates: WriteRates) -> dict[str, object]:
+        """The drive's facts and its time until full at the rate in use and at each of the
+        two rates, all from one reading of its free space."""
         try:
             if not os.path.isdir(path):
                 raise FileNotFoundError(path)
             usage = shutil.disk_usage(path)
         except OSError:
-            return {"path": path, "found": False, "total_bytes": None, "used_bytes": None, "free_bytes": None, "seconds_until_full": None}
+            return {
+                "path": path,
+                "found": False,
+                "total_bytes": None,
+                "used_bytes": None,
+                "free_bytes": None,
+                "seconds_until_full": None,
+                "seconds_until_full_average": None,
+                "seconds_until_full_conservative": None,
+            }
         return {
             "path": path,
             "found": True,
             "total_bytes": usage.total,
             "used_bytes": usage.used,
             "free_bytes": usage.free,
-            "seconds_until_full": round(seconds_until_full(usage.free, rate)),
+            "seconds_until_full": round(seconds_until_full(usage.free, rates.rate)),
+            "seconds_until_full_average": round(seconds_until_full(usage.free, rates.average)),
+            # the conservative rate is 0 when 90 percent of the clips are empty
+            # files: no projection then
+            "seconds_until_full_conservative": round(seconds_until_full(usage.free, rates.conservative)) if rates.conservative > 0 else None,
         }
 
     def _clips_in_temp(self) -> tuple[int, int, int]:

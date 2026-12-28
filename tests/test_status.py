@@ -65,6 +65,7 @@ class Status(TypedDict):
     written: str
     recording: bool
     run: dict[str, object]
+    write_rate: dict[str, object]
     save_drive: dict[str, object]
     temp_drive: dict[str, object]
 
@@ -95,7 +96,10 @@ def test_the_file_has_every_field_and_no_temporary_name_left(tmp_path: Path, cap
     assert status["run"]["state"] == "running" and status["run"]["message"] == ""
     assert status["run"]["machine_name"] == platform.node()  # no machine_name in the config
     for name, drive in (("save_drive", status["save_drive"]), ("temp_drive", status["temp_drive"])):
-        assert sorted(drive) == sorted(["path", "found", "total_bytes", "used_bytes", "free_bytes", "seconds_until_full"] + (["accepting_clips"] if name == "save_drive" else ["clips_waiting"]))
+        assert sorted(drive) == sorted(
+            ["path", "found", "total_bytes", "used_bytes", "free_bytes", "seconds_until_full", "seconds_until_full_average", "seconds_until_full_conservative"]
+            + (["accepting_clips"] if name == "save_drive" else ["clips_waiting"])
+        )  # the two projections joined the file with #58
         assert drive["found"] is True and cast(int, drive["free_bytes"]) > 0
     assert status["save_drive"]["accepting_clips"] is True
     assert status["temp_drive"]["clips_waiting"] == 0
@@ -247,6 +251,67 @@ def test_the_conservative_rate_uses_the_90th_percentile_clip(tmp_path: Path, mon
     assert w.rate == 9 * MB / 60  # the 9th of ten by nearest rank
     assert percentile([], 90) == 0 and percentile([5], 90) == 5 and percentile([1, 2, 3, 4], 90) == 4
 
+
+def test_before_the_rig_is_measured_both_rates_in_the_file_are_the_assumed_rate(tmp_path: Path):
+    w = writer(tmp_path)
+    w.write(cameras_alive=True, force=True)
+    status = read(w)
+    assert status["write_rate"] == {
+        "measured": False,
+        "average_bytes_per_s": write_rate(1),
+        "conservative_bytes_per_s": write_rate(1),
+        "in_use": "assumed",
+    }
+    for drive in (status["save_drive"], status["temp_drive"]):
+        assert drive["seconds_until_full_average"] == drive["seconds_until_full"]
+        assert drive["seconds_until_full_conservative"] == drive["seconds_until_full"]
+
+
+def test_once_measured_the_file_has_both_rates_and_both_projections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    w = writer(tmp_path)
+    list_clip(w, 1, 6 * MB)
+    list_clip(w, 2, 12 * MB)
+    run_time(w, 150)
+    average, conservative = 18 * MB / 120, 12 * MB / 60
+    a_day = ratrixcam_status.CONSERVATIVE_BELOW_S
+    # two days left at the average rate, then half a day
+    for days, in_use, rate in ((2, "average", average), (0.5, "conservative", conservative)):
+        free = int(average * a_day * days)
+        save_free(monkeypatch, free)
+        status = snap(w, True)
+        assert status["write_rate"] == {
+            "measured": True,
+            "average_bytes_per_s": average,
+            "conservative_bytes_per_s": conservative,
+            "in_use": in_use,
+        }
+        assert w.write_rate.average_rate() == average and w.write_rate.conservative_rate() == conservative
+        for drive in (status["save_drive"], status["temp_drive"]):
+            assert drive["seconds_until_full"] == round(free / rate)
+            assert drive["seconds_until_full_average"] == round(free / average)
+            assert drive["seconds_until_full_conservative"] == round(free / conservative)
+            assert cast(int, drive["seconds_until_full_conservative"]) <= cast(int, drive["seconds_until_full_average"])
+
+
+def test_a_missing_drive_has_no_projection_at_either_rate(tmp_path: Path):
+    w = writer(tmp_path)
+    shutil.rmtree(w.config.save_path)
+    status = snap(w, True)
+    assert status["save_drive"]["seconds_until_full_average"] is None
+    assert status["save_drive"]["seconds_until_full_conservative"] is None
+    assert status["temp_drive"]["seconds_until_full_average"] is not None
+
+
+def test_a_conservative_rate_of_zero_gives_no_conservative_projection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    w = writer(tmp_path)
+    for index in range(1, 10):
+        list_clip(w, index, 0)
+    list_clip(w, 10, 6 * MB)  # nine of ten clips are empty files
+    run_time(w, 620)
+    save_free(monkeypatch, 10**12)
+    save = snap(w, True)["save_drive"]
+    assert save["seconds_until_full_conservative"] is None
+    assert save["seconds_until_full_average"] == save["seconds_until_full"]
 
 
 

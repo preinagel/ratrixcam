@@ -384,9 +384,24 @@ function staleSince(written, now, intervalS) {
   return written;
 }
 
+// the time left that the warnings judge: the conservative projection, or
+// seconds_until_full from a status file without one
+function judgedLeft(drive) {
+  const conservative = drive.seconds_until_full_conservative;
+  return conservative != null ? conservative : drive.seconds_until_full;
+}
+
+// the time left as text: the two projections as a range, the smaller first,
+// when both exist and differ by more than a minute; else one figure
+function fmtTimeLeft(drive) {
+  const conservative = drive.seconds_until_full_conservative, average = drive.seconds_until_full_average;
+  if (conservative == null || average == null || Math.abs(average - conservative) <= 60) return fmtDHM(judgedLeft(drive));
+  return `${fmtDHM(Math.min(conservative, average))} to ${fmtDHM(Math.max(conservative, average))}`;
+}
+
 // {cls, head, body} for the drive banner, or null. Every statement of fact (not recording,
 // save drive full, clips waiting in temp) comes from a field python writes; the viewer's own
-// decisions are only the time-based colours on python's seconds_until_full.
+// decisions are only the time-based colours on python's projections (judgedLeft).
 function driveWarning() {
   const st = state.status;
   if (!st) return null;
@@ -406,7 +421,7 @@ function driveWarning() {
     const capacity = tempLeft != null ? `temp drive cache capacity ${fmtDHM(tempLeft)}` : "";
     return { cls: "alarm", head: "SAVE DRIVE FULL", body: [waiting, capacity].filter(Boolean).join("; ") };
   }
-  const left = save.seconds_until_full;
+  const left = judgedLeft(save);
   if (left == null) return null;
   if (left < ALARM_S) return { cls: "alarm", head: "SAVE DRIVE NEARLY FULL", body: `${fmtDHM(left)} of recording left` };
   if (left < WARN_S) return { cls: "warn", head: `Save drive has space for another ${fmtDHM(left)}`, body: "" };
@@ -445,9 +460,10 @@ function renderAccounting() {
   const left = [], right = [];
   left.push(cellHTML("Started", state.runStarted ? `${fmtDate(state.runStarted)} ${fmtHM(state.runStarted)}` : ""));
   left.push(cellHTML("Running for", state.runStarted ? fmtDHM((now - state.runStarted) / 1000) : ""));
-  const leftKnown = save.found !== false && save.seconds_until_full != null;
-  const leftCls = !leftKnown ? "" : save.seconds_until_full <= 0 ? "zero" : save.seconds_until_full < WARN_S ? "warn" : "";
-  left.push(cellHTML("Recording time left", leftKnown ? fmtDHM(save.seconds_until_full) : "", leftCls, stale));
+  const timeLeft = judgedLeft(save);
+  const leftKnown = save.found !== false && timeLeft != null;
+  const leftCls = !leftKnown ? "" : timeLeft <= 0 ? "zero" : timeLeft < WARN_S ? "warn" : "";
+  left.push(cellHTML("Recording time left", leftKnown ? fmtTimeLeft(save) : "", leftCls, stale));
   left.push(cellHTML("Clip length", cfg ? `${Number.isInteger(cfg.time_slice / 60) ? cfg.time_slice / 60 : (cfg.time_slice / 60).toFixed(1)} min` : ""));
 
   right.push(cellHTML("Save drive", cfg ? shortPath(cfg.save_path) : ""));
