@@ -81,6 +81,13 @@ class FakeClock:
         self.now += seconds + self.OVERRUN
 
 
+# The loop reads the fake camera itself, without the reader's thread: the fake
+# clock is not made for two threads, and the runs stay deterministic.
+@pytest.fixture(autouse=True)
+def read_without_a_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "FrameReader", server.DirectReader)
+
+
 def run_server(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, frames: int, calibration: Calibration | None = None,
     silences: dict[int, float] | None = None, give_up: float = 1.0, time_slice: int = 1,
@@ -328,8 +335,8 @@ def test_the_row_of_each_still_frame_carries_its_mean_luminance_and_no_other_row
     config, writers = run_server(monkeypatch, tmp_path, frames=230, silences={175: 0.04})
     path = sorted(Path(config.save_path).glob("Test_subj001_cam1_*/*_frames.csv"))[0]
     lines = path.read_text().splitlines()
-    assert lines[0] == "frame,arrived,waited_s,worked_s,kind,y_mean"
-    assert all(line.count(",") == 5 for line in lines)
+    assert lines[0] == "frame,arrived,waited_s,worked_s,kind,y_mean,dropped"  # dropped joined with #71
+    assert all(line.count(",") == 6 for line in lines)
 
     clips = sidecars(config)
     assert [len(rows) for rows in clips] == [w.frames for w in writers]
@@ -361,9 +368,34 @@ def test_the_mean_is_the_only_field_a_still_frame_adds_to_its_row(tmp_path: Path
     times.add_filler(1, 1763550000.157, "duplicate")
     times.close()
     _, plain, still, filler = path.read_text().splitlines()
-    assert plain.endswith(",0.0310,0.0021,frame,")
-    assert still == plain + "100.0"  # to one decimal
-    assert filler.endswith(",,,duplicate,")
+    assert plain.endswith(",0.0310,0.0021,frame,,0")  # no mean; nothing dropped (#71's column)
+    assert still.endswith(",0.0310,0.0021,frame,100.0,0")  # the mean to one decimal
+    assert still.split(",")[:5] == plain.split(",")[:5]
+    assert filler.endswith(",,,duplicate,,")
+
+
+# ------------------------------------------------- frames dropped at the reader's queue
+
+def test_dropped_frames_are_written_to_the_next_row_and_said_once_when_the_clip_closes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    counts = {5: 2, 9: 1, 60: 4}  # by arrived frame: two in the first clip, one in the second
+    taken: list[int] = []
+
+    def take_dropped(_reader: server.DirectReader) -> int:
+        taken.append(counts.get(len(taken), 0))
+        return taken[-1]
+
+    monkeypatch.setattr(server.DirectReader, "take_dropped", take_dropped)
+    config, _ = run_server(monkeypatch, tmp_path, frames=230, silences={175: 0.04})
+    out = capsys.readouterr().out
+    clips = sidecars(config)
+    arrived = [row["dropped"] for rows in clips for row in rows if row["kind"] == "frame"]
+    assert arrived == [str(n) for n in taken]
+    assert all(row["dropped"] == "" for rows in clips for row in rows if row["kind"] != "frame")
+    names = sorted(path.name for path in Path(config.save_path).glob("Test_subj001_cam1_*/*.mp4"))
+    assert len(names) == 2
+    assert out.count("the capture loop fell behind") == 2
+    for name, n in zip(names, (3, 4)):
+        assert f"WARNING: camera subj001_cam1: the capture loop fell behind: {n} frame(s) dropped at the reader's queue in {name}\n" in out
 
 
 def test_a_camera_without_an_entry_is_said_and_measured_instead(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):

@@ -1,9 +1,11 @@
 import argparse
 import multiprocessing
 import os
+import queue
 import shutil
 import signal
 import statistics
+import threading
 import time
 import math
 from collections import deque
@@ -277,6 +279,16 @@ DUPLICATE_FILLERS = 1  # the first missing slots of a hole are duplicates of the
 EMPTY_READ_PAUSE = 0.1  # a read that came back empty at once is followed by this pause: a dead capture answers
                         # at once and would otherwise spin until the give-up
                    # than this from nominal, and the standard value is what players expect in the label
+# Frames the reader's queue holds: one second of frames at the usual rate. A
+# loop that falls behind by more than this is losing frames, and the count of
+# dropped frames says so.
+READER_QUEUE_FRAMES = 30
+# Seconds the loop waits at the reader's queue for a frame. An empty take after
+# this long is to the loop what an empty read of the capture is.
+READER_WAIT_S = 1.0
+# Seconds stop() waits for the reader's last read to return: a few times the
+# backend's own wait of about a second.
+READER_STOP_WAIT_S = 5.0
 
 
 def rig_settled_at(started: float, device_id: int, n_cameras: int, time_slice: int) -> float:
@@ -543,6 +555,107 @@ def grab_frame(capture: cv2.VideoCapture, name: str) -> Grabbed | None:
     return Grabbed(frame, arrived, arrived - asked)
 
 
+class FrameReader:
+    """Reads the capture in a thread of its own, which does nothing else, so that a frame
+    arriving while the loop is busy is stamped and kept instead of overwritten in the
+    capture's single buffer. The loop takes the frames from a bounded queue, in order. When
+    the queue is full the new frame is dropped and counted. Between start() and stop() the
+    capture is read by this thread alone."""
+
+    def __init__(self, capture: cv2.VideoCapture, name: str, queue_frames: int = READER_QUEUE_FRAMES):
+        self._capture: cv2.VideoCapture = capture
+        self._name: str = name
+        self._frames: queue.Queue[Grabbed] = queue.Queue(maxsize=queue_frames)
+        self._lock: threading.Lock = threading.Lock()  # guards _dropped
+        self._dropped: int = 0  # frames dropped since the last take_dropped()
+        self._stopping: threading.Event = threading.Event()
+        self.failure: str | None = None  # why the thread ended on its own, if it did
+        self._thread: threading.Thread = threading.Thread(target=self._read_frames, name=f"reader {name}", daemon=True)
+
+    def _read_frames(self) -> None:
+        """The thread: read until stopped. A read that gave no frame is only read again (after
+        EMPTY_READ_PAUSE when it came back at once: a dead capture answers at once and would
+        otherwise spin); the loop judges the silence by the clock. An exception in the read
+        ends the thread with its reason in `failure`; the loop sees it through `alive`."""
+        try:
+            while not self._stopping.is_set():
+                asked = time.time()
+                grabbed = grab_frame(self._capture, self._name)
+                if grabbed is None:
+                    if time.time() - asked < EMPTY_READ_PAUSE:
+                        time.sleep(EMPTY_READ_PAUSE)
+                    continue
+                try:
+                    self._frames.put_nowait(grabbed)
+                except queue.Full:
+                    with self._lock:
+                        self._dropped += 1
+        except Exception as e:  # noqa: BLE001  # the thread must not die silently
+            self.failure = f"{type(e).__name__}: {e}"
+
+    def start(self) -> None:
+        """Start reading."""
+        self._thread.start()
+
+    def get(self, timeout: float) -> Grabbed | None:
+        """The oldest frame not yet taken, or None when none arrived within timeout seconds."""
+        try:
+            return self._frames.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def take_dropped(self) -> int:
+        """The frames dropped at the full queue since the previous call."""
+        with self._lock:
+            dropped, self._dropped = self._dropped, 0
+        return dropped
+
+    def stop(self) -> None:
+        """Have the thread end once its current read returns, and wait for that up to
+        READER_STOP_WAIT_S. Frames still in the queue are left there."""
+        self._stopping.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=READER_STOP_WAIT_S)
+
+    @property
+    def alive(self) -> bool:
+        """Whether the thread is running."""
+        return self._thread.is_alive()
+
+
+class DirectReader:
+    """FrameReader's interface without the thread or the queue: each get() is one read of
+    the capture by the caller. The tests drive the loop with it deterministically."""
+
+    def __init__(self, capture: cv2.VideoCapture, name: str):
+        self._capture: cv2.VideoCapture = capture
+        self._name: str = name
+        self._started: bool = False
+        self.failure: str | None = None  # never set: the caller's own read raises instead
+
+    def start(self) -> None:
+        """Nothing to launch: get() does the reading."""
+        self._started = True
+
+    def get(self, timeout: float) -> Grabbed | None:
+        """One read of the capture; the backend's own wait applies and timeout is unused."""
+        _ = timeout
+        return grab_frame(self._capture, self._name)
+
+    def take_dropped(self) -> int:
+        """Always 0: there is no queue to overflow."""
+        return 0
+
+    def stop(self) -> None:
+        """Nothing to wait for."""
+        self._started = False
+
+    @property
+    def alive(self) -> bool:
+        """Whether it is between start() and stop(); there is no thread."""
+        return self._started
+
+
 def write_frame(writer: cv2.VideoWriter, frame: MatLike, params: CameraParams, stamp: datetime, overlay_text: str) -> None:
     """Overlay the text and the frame's time stamp, then write the frame to the clip."""
     date_text = stamp.strftime("%Y%m%d")
@@ -563,19 +676,23 @@ def write_frame(writer: cv2.VideoWriter, frame: MatLike, params: CameraParams, s
     writer.write(frame)
 
 
-FRAME_TIMES_HEADER = "frame,arrived,waited_s,worked_s,kind,y_mean\n"  # the schema of the file named by ratrixcam_naming.frame_times_filename
+FRAME_TIMES_HEADER = "frame,arrived,waited_s,worked_s,kind,y_mean,dropped\n"  # the schema of the file named by ratrixcam_naming.frame_times_filename
 FRAME_KINDS = ("frame", "duplicate", "blank")  # a frame the camera delivered; the fillers for a hole
 
 
 class FrameTimes:
     """The frame-time file of one clip: for every frame written its number, the clock when
-    it arrived, the seconds the loop waited for it, the seconds the loop worked between the
-    previous read's return and asking for this one, and its kind. A filler's row carries the
-    nominal time of its slot and no wait or work. A gap after a long wait is a frame the
-    camera or the link did not deliver; a gap after long work is a frame that was overwritten
-    while the loop was busy; the clip alone cannot tell the two apart. The row of a frame
-    the still was made from also carries y_mean, the mean luminance (0 to 255) of the frame
-    as the camera delivered it; the field is empty in every other row. The header line is the
+    it arrived, the seconds the read of the capture waited for it, the seconds from the
+    previous frame's arrival (or the last empty take) to the loop asking for this one, which
+    are the loop's work and the time the previous frame lay in the reader's queue, and its
+    kind. A filler's row carries the nominal time of its slot and no wait or work. The row of
+    a frame the still was made from also carries y_mean, the mean luminance (0 to 255) of the
+    frame as the camera delivered it; the field is empty in every other row. The last field,
+    dropped, is the number of frames the reader dropped at its full queue since the previous
+    arrived frame's row, 0 normally and empty in a filler's row. The dropped frames are newer
+    than those then in the queue, so their gap in the arrivals comes up to a queue's length
+    of rows after the count. A gap with no such count is frames the camera or the link did
+    not deliver, or that the reader was late for. The header line is the
     schema: readers take columns by name. The file is written line by line as the clip grows,
     so a camera process killed mid-clip leaves one whose last line may be cut off and that
     ends before the clip's last frame; readers tolerate a truncated final line."""
@@ -589,20 +706,21 @@ class FrameTimes:
         except OSError as e:
             print(f"WARNING: could not open the frame-time file {os.path.basename(path)}: {e.strerror or e}; the clip is recorded without it")
 
-    def add(self, frame: int, arrived: float, waited: float, worked: float, y_mean: float | None = None) -> None:
-        """A frame the camera delivered; y_mean only for a frame the still was made from."""
+    def add(self, frame: int, arrived: float, waited: float, worked: float, y_mean: float | None = None, dropped: int = 0) -> None:
+        """A frame the camera delivered; y_mean only for a frame the still was made from;
+        dropped, the frames the reader dropped since the previous call."""
         if self.file is None:
             return
         stamp = datetime.fromtimestamp(arrived).strftime("%Y-%m-%d %H:%M:%S.%f")
         luminance = "" if y_mean is None else f"{y_mean:.1f}"
-        _ = self.file.write(f"{frame},{stamp},{waited:.4f},{worked:.4f},frame,{luminance}\n")
+        _ = self.file.write(f"{frame},{stamp},{waited:.4f},{worked:.4f},frame,{luminance},{dropped}\n")
 
     def add_filler(self, frame: int, slot: float, kind: str) -> None:
         """A filler written for a slot no frame arrived in: its nominal time, and its kind."""
         if self.file is None:
             return
         stamp = datetime.fromtimestamp(slot).strftime("%Y-%m-%d %H:%M:%S.%f")
-        _ = self.file.write(f"{frame},{stamp},,,{kind},\n")
+        _ = self.file.write(f"{frame},{stamp},,,{kind},,\n")
 
     def close(self) -> None:
         if self.file is not None:
@@ -686,12 +804,14 @@ def wait_for_transfers(processes: list[Process], abort_event: Event | None) -> t
 
 
 def run(
-    config: Config, device_id: int, stop_event: Event, abort_event: Event | None = None, calibration: Calibration | None = None
+    config: Config, device_id: int, stop_event: Event, abort_event: Event | None = None, calibration: Calibration | None = None,
+    reader_factory: Callable[[cv2.VideoCapture, str], FrameReader | DirectReader] | None = None,
 ):
     """Record from the camera at device_id until stop_event. calibration, when given, holds
     the rate each camera delivers on its own, measured by the calibration program; a camera
     with no valid entry records at the rate measured in its warm-up instead, with the wider
-    uncertainty that implies."""
+    uncertainty that implies. reader_factory makes the reader the loop takes its frames from,
+    given the capture and the camera's name; a FrameReader when None."""
     camera = config.cameras[device_id]
     params = CameraParams(
         name=camera_name(config.subject_prefix, camera.subjID, camera.view),
@@ -789,11 +909,12 @@ def run(
     arrived_frames: int = 0
     written_frames: int = 0
     clip_arrived: int = 0  # frames that arrived in the open clip
+    clip_dropped: int = 0  # frames dropped at the reader's queue, as counted in the open clip's rows
     clip_count: int = 0
     file_transfer_processes: list[Process] = []
     writer_state: WriterState | None = None
     last_arrived: float = time.time()  # when the previous frame came back: the give-up and the silence lines count from it
-    pass_end: float = last_arrived  # when the previous read came back, frame or not: the loop's work since then goes in the frame-time file
+    pass_end: float = last_arrived  # the previous frame's arrival, or the end of an empty take: the time from it to the next take goes in the frame-time file
     silent_said: bool = False
     # A hole in the arrivals is filled slot by slot from the nominal time of the last written
     # slot: a duplicate of the last frame for the first DUPLICATE_FILLERS slots, blanks after.
@@ -824,6 +945,14 @@ def run(
         if message is not None:
             print(message)
 
+    def warn_of_dropped(clip: str) -> None:
+        """Say so when the rows of the clip being closed counted dropped frames."""
+        if clip_dropped > 0:
+            print(
+                f"WARNING: camera {params.name}: the capture loop fell behind: {clip_dropped} frame(s) "
+                + f"dropped at the reader's queue in {clip}"
+            )
+
     def close_clip_at_boundary() -> None:
         """The clock has passed the open clip's slice: fill its hole, if any, with the slots
         that fell due up to the boundary, release the clip, compare its arrived count with
@@ -840,19 +969,28 @@ def run(
             fill(slots)
         seconds = boundary - start
         close_writer(writer_state, file_transfer_processes, manifest, config.save_path)
+        warn_of_dropped(writer_state.file_name)
         message = rate_watch.clip_closed(clip_arrived, seconds, start)
         if message is not None:
             print(message)
         file_transfer_processes = release_finished(file_transfer_processes)
         writer_state = None
 
-    # one pass per read until the camera is stopped: a frame, or an empty read after the
-    # backend's wait of about a second, which is when the clock alone drives the clip
+    reader = FrameReader(capture, params.name) if reader_factory is None else reader_factory(capture, params.name)
+    reader.start()
+
+    # one pass per take from the reader until the camera is stopped: a frame, or
+    # an empty take after READER_WAIT_S, which is when the clock alone drives
+    # the clip
     while capture.isOpened() and not stop_event.is_set():
         asked = time.time()
-        grabbed = grab_frame(capture, params.name)
+        grabbed = reader.get(timeout=READER_WAIT_S)
         if grabbed is None:
             now = time.time()
+            if not reader.alive:
+                # the reader's read raised: nothing more will come from it
+                print(f"Cam_server: camera {params.name}'s reader stopped ({reader.failure or 'no reason given'}); presumed offline")
+                break
             if now - last_arrived > GIVE_UP_SECONDS:
                 print(f"Cam_server: no frame from camera {params.name} for {GIVE_UP_SECONDS:.0f} s at {datetime.now().strftime('%H:%M:%S')}; presumed offline")
                 break
@@ -888,6 +1026,7 @@ def run(
         if writer_state is None:
             start = now  # the clip's clock starts at its first frame; the clip ends when the clock passes time_slice
             clip_arrived = 0
+            clip_dropped = 0
             clip_count += 1
             slot_time, in_hole, hole_fillers = now, False, 0
 
@@ -929,7 +1068,9 @@ def run(
 
         overlay_text: str = camera_label + ' frame ' + str(written_frames)
         write_frame(writer_state.writer, grabbed.frame, params, current_datetime, overlay_text)
-        writer_state.times.add(written_frames, now, grabbed.waited, asked - pass_end, y_mean=y_mean)
+        dropped = reader.take_dropped()
+        clip_dropped += dropped
+        writer_state.times.add(written_frames, now, grabbed.waited, asked - pass_end, y_mean=y_mean, dropped=dropped)
         last_written = grabbed.frame.copy()  # the duplicate filler, should the next slot stay empty
         written_frames += 1
         clip_arrived += 1
@@ -949,11 +1090,13 @@ def run(
 
     # reach this line whenever camera fails to capture a frame (camera presumed offline)
     print(f"Camera server {device_id+1} attempting to shut down nicely")
+    reader.stop()
     capture.release()
     if writer_state is not None:
         # on an abort the clip is still released and listed, but not transferred
         aborted = abort_event is not None and abort_event.is_set()
         close_writer(writer_state, file_transfer_processes, manifest, config.save_path, transfer=not aborted)
+        warn_of_dropped(writer_state.file_name)
 
     file_transfer_processes = release_finished(file_transfer_processes)
     print(
