@@ -26,13 +26,16 @@ from ratrixcam_status import StatusWriter
 from ratrixcam_utils import (
     Calibration,
     Config,
+    calibration_mismatches,
     calibration_path,
     ensure_dir_exists,
     load_calibration,
     load_settings,
     not_writable,
+    read_camera_inventory,
     seconds_until_full,
     temp_is_clear,
+    usb_ids_unread,
     write_rate,
 )
 
@@ -67,6 +70,34 @@ def cameras_are_distinct(config: Config) -> bool:
             ok = False
         _ = seen_positions.setdefault(camera.position, idx)
     return ok
+
+
+def calibration_cameras_present(calibration: Calibration) -> bool:
+    """False, with messages, if a camera the calibration was made with is not the one on its
+    port now. A calibration that records no camera identities, or an inventory that cannot
+    be read, gives a warning and no refusal."""
+    if not any(entry.records_identity() for entry in calibration.cameras):
+        print(
+            "WARNING: the calibration file records no camera identities (made before the check, or "
+            + "without the system's USB report); recalibrate to enable the check"
+        )
+        return True
+    inventory = read_camera_inventory()
+    if inventory is None:
+        print("WARNING: the camera inventory could not be read; the calibration's camera identities are not checked")
+        return True
+    if any(usb_ids_unread(camera) for camera in inventory):
+        print("WARNING: the USB report could not be read; the calibration's camera identities are not checked")
+        return True
+    mismatches = calibration_mismatches(calibration, inventory)
+    for message in mismatches:
+        print(f"ERROR: {message}")
+    if mismatches:
+        print(
+            "ERROR: the camera on that port is not the one calibrated; recalibrate (ratrixcam_calibrate.py) "
+            + "or restore the camera, then launch again"
+        )
+    return not mismatches
 
 
 def run_without_handlers(config: Config, stop_event: Event, abort_event: Event, calibration: Calibration | None = None):
@@ -611,6 +642,8 @@ def main():
         if calibration is None:
             return
         print(f"Calibration of {calibration.calibrated} loaded from {os.path.basename(calibration_file)}")
+        if not calibration_cameras_present(calibration):
+            return
     else:
         print(f"No calibration file at {calibration_file}: each camera's frame rate is measured at launch instead")
     if not cameras_are_distinct(config):

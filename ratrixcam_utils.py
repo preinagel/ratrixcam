@@ -161,7 +161,15 @@ class CameraCalibration(BaseModel):
     index: int  # the camera's place in the config's list, counted from 0: the index the server opens
     name: str  # the camera name the config gave at calibration time, a check against the config in use
     position: Position
-    unique_id: str | None = None  # the system's id of the camera on that port, once it can be read at launch
+    # The camera on the port at calibration time, from the system's reports (the
+    # entry of the camera inventory at this index). All None when the inventory
+    # could not be read, had no such entry, or in files from before these were
+    # recorded.
+    unique_id: str | None = None  # the system's id of the camera on that port
+    vendor: int | None = None  # USB vendor id
+    product: int | None = None  # USB product id
+    # The USB report's name: the only difference between some kinds of camera.
+    usb_name: str | None = None
     requested_width: int  # the mode the calibration was made in; another mode needs its own
     requested_height: int
     requested_fps: int
@@ -173,6 +181,11 @@ class CameraCalibration(BaseModel):
     seconds: float  # over this long
     gaps: int  # intervals of more than 2.5 typical ones during the measurement: holes of two or more frames
     picture: PictureStatistics | None = None  # the picture during the measurement; absent in files from before it was recorded
+
+    def records_identity(self) -> bool:
+        """Whether the entry says which camera was on the port when it was made: both
+        USB ids are needed; a name alone (the USB report failed) is no identity."""
+        return self.vendor is not None and self.product is not None
 
 
 class Calibration(BaseModel):
@@ -499,6 +512,41 @@ def read_camera_inventory() -> list[CameraInventoryEntry] | None:
     if camera_text is None:
         return None
     return camera_inventory(system_report("SPUSBDataType") or "", camera_text)
+
+
+def usb_ids_unread(camera: CameraInventoryEntry) -> bool:
+    """A USB camera (one with a location id) whose vendor or product id is missing: the USB
+    report could not be read or did not list it."""
+    return camera.location is not None and (camera.vendor is None or camera.product is None)
+
+
+def _camera_identity(usb_name: str | None, vendor: int | None, product: int | None) -> str:
+    """A camera's USB name and ids for a message: 'USB Camera' (0x0c45:0x6366)."""
+    ids = ":".join(f"0x{value:04x}" if value is not None else "-" for value in (vendor, product))
+    return f"{usb_name!r} ({ids})" if usb_name else f"no USB name ({ids})"
+
+
+def calibration_mismatches(calibration: Calibration, inventory: list[CameraInventoryEntry]) -> list[str]:
+    """One message for each calibration entry whose recorded camera is not the one the
+    inventory has at its index now, or whose index has no camera there; [] when all
+    match. An entry that records no identity is not checked, nor is a port whose USB
+    camera has no ids in the inventory (the USB report failed): the caller warns."""
+    present = {camera.expected_index: camera for camera in inventory}
+    messages: list[str] = []
+    for entry in calibration.cameras:
+        if not entry.records_identity():
+            continue
+        camera = present.get(entry.index)
+        if camera is not None and usb_ids_unread(camera):
+            continue
+        if camera is not None and (camera.vendor, camera.product, camera.usb_name) == (entry.vendor, entry.product, entry.usb_name):
+            continue
+        now = _camera_identity(camera.usb_name, camera.vendor, camera.product) if camera is not None else "no camera"
+        calibrated = _camera_identity(entry.usb_name, entry.vendor, entry.product)
+        # both numberings: people count cameras from 1, the inventory's table
+        # from 0
+        messages.append(f"camera {entry.index + 1} (index {entry.index}): calibrated with {calibrated}, now {now}")
+    return messages
 
 
 INVENTORY_NOTE = (

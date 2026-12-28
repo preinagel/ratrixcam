@@ -49,6 +49,7 @@ from ratrixcam_server import FIRST_FRAME_WAIT, GIVE_UP_SECONDS, measure_camera
 from ratrixcam_utils import (
     Calibration,
     CameraCalibration,
+    CameraInventoryEntry,
     Config,
     PictureStatistics,
     PileUp,
@@ -56,6 +57,8 @@ from ratrixcam_utils import (
     count_video_devices,
     load_settings,
     pile_up as pile_up,  # part of this module's names too
+    read_camera_inventory,
+    usb_ids_unread,
 )
 
 DISCARD_SECONDS = 30.0  # the camera streams this long before the measurement starts
@@ -160,10 +163,17 @@ def describe_pile_up(p: PileUp) -> str:
 
 
 def attempt_camera(
-    config: Config, index: int, discard: float, measure: float, first_frame_wait: float, give_up_after: float
+    config: Config,
+    index: int,
+    discard: float,
+    measure: float,
+    first_frame_wait: float,
+    give_up_after: float,
+    identity: CameraInventoryEntry | None = None,
 ) -> CameraCalibration | str:
     """One session with the camera at index: open it, let it run for `discard` seconds,
-    measure it for `measure` seconds and close it. The entry, or the reason it failed."""
+    measure it for `measure` seconds and close it. The entry, which records `identity` (the
+    inventory's camera at that index) when given, or the reason it failed."""
     camera = config.cameras[index]
     name = camera_name(config.subject_prefix, camera.subjID, camera.view)
     width, height, fps = camera.width or config.default_width, camera.height or config.default_height, camera.fps or config.default_fps
@@ -215,6 +225,10 @@ def attempt_camera(
         index=index,
         name=name,
         position=camera.position,
+        unique_id=identity.unique_id if identity is not None else None,
+        vendor=identity.vendor if identity is not None else None,
+        product=identity.product if identity is not None else None,
+        usb_name=identity.usb_name if identity is not None else None,
         requested_width=width,
         requested_height=height,
         requested_fps=fps,
@@ -238,17 +252,18 @@ def calibrate_camera(
     retry_pause: float = RETRY_PAUSE,
     first_frame_wait: float = FIRST_FRAME_WAIT,
     give_up_after: float = GIVE_UP_SECONDS,
+    identity: CameraInventoryEntry | None = None,
 ) -> CameraCalibration | None:
     """The camera at index, in up to `attempts` sessions `retry_pause` apart, each abandoned
     once the camera has delivered nothing for `give_up_after` seconds (`first_frame_wait`
-    for its first frame). The first session's entry; None, after a line per failed session
-    and one at the end, when every session failed."""
+    for its first frame). The first session's entry, which records `identity` when given;
+    None, after a line per failed session and one at the end, when every session failed."""
     camera = config.cameras[index]
     name = camera_name(config.subject_prefix, camera.subjID, camera.view)
     width, height, fps = camera.width or config.default_width, camera.height or config.default_height, camera.fps or config.default_fps
     print(f"Camera {index + 1} of {len(config.cameras)}, {name} at position {camera.position}: requesting {width}x{height} at {fps} fps")
     for attempt in range(1, attempts + 1):
-        result = attempt_camera(config, index, discard, measure, first_frame_wait, give_up_after)
+        result = attempt_camera(config, index, discard, measure, first_frame_wait, give_up_after, identity)
         if not isinstance(result, str):
             return result
         print(f"WARNING: camera {name} {result} (attempt {attempt} of {attempts})")
@@ -260,10 +275,31 @@ def calibrate_camera(
 
 
 def calibrate(
-    config: Config, config_file: str, discard: float, measure: float, attempts: int = ATTEMPTS, retry_pause: float = RETRY_PAUSE
+    config: Config,
+    config_file: str,
+    discard: float,
+    measure: float,
+    attempts: int = ATTEMPTS,
+    retry_pause: float = RETRY_PAUSE,
+    inventory: list[CameraInventoryEntry] | None = None,
 ) -> Calibration:
-    """Every camera of the config in turn; the Calibration to write."""
-    entries = [calibrate_camera(config, index, discard, measure, attempts, retry_pause) for index in range(len(config.cameras))]
+    """Every camera of the config in turn; the Calibration to write. Each entry records the
+    camera the inventory expects at its index; without an inventory, or an entry in it for
+    an index, that is left out, with one warning."""
+    # a USB camera without its ids (the USB report failed) is no identity
+    identities = {camera.expected_index: camera for camera in inventory or [] if not usb_ids_unread(camera)}
+    missing = [index for index in range(len(config.cameras)) if index not in identities]
+    if inventory is None:
+        print("WARNING: the camera inventory could not be read: the calibration cannot record which camera is on each port")
+    elif missing:
+        print(
+            f"WARNING: the camera inventory has no entry for index {', '.join(map(str, missing))}: "
+            + "the calibration cannot record which camera is on that port"
+        )
+    entries = [
+        calibrate_camera(config, index, discard, measure, attempts, retry_pause, identity=identities.get(index))
+        for index in range(len(config.cameras))
+    ]
     return Calibration(
         calibrated=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         code_version=code_version(),
@@ -310,7 +346,7 @@ def main() -> int:
         return 1
     print(f"Calibrating {n} camera(s), about {n * (discard + measure + FIRST_FRAME_WAIT) / 60:.0f} min in all; the camera program must not be running")
     print("A minute should have passed since the camera program was stopped: a camera reopened sooner can deliver almost nothing for a while")
-    calibration = calibrate(config, config_file, discard, measure, ATTEMPTS, RETRY_PAUSE)
+    calibration = calibrate(config, config_file, discard, measure, ATTEMPTS, RETRY_PAUSE, read_camera_inventory())
     try:
         with open(output, "w") as f:
             _ = f.write(calibration_json(calibration))

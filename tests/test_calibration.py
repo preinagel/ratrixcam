@@ -12,12 +12,26 @@ import pytest
 from test_camera_measure import FakeCapture
 from test_run_metadata import make_config
 
-from ratrixcam_utils import Calibration, CameraCalibration, PileUp, calibration_path, load_calibration
+from ratrixcam_utils import (
+    Calibration,
+    CameraCalibration,
+    CameraInventoryEntry,
+    PileUp,
+    calibration_mismatches,
+    calibration_path,
+    load_calibration,
+)
 
 if TYPE_CHECKING:  # the real module for the checker; at run time the suite skips without OpenCV
     import ratrixcam_calibrate as calibrate
 else:
     calibrate = pytest.importorskip("ratrixcam_calibrate")
+
+
+@pytest.fixture(autouse=True)
+def no_system_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The calibration program's main() reads the camera inventory: never the real one here."""
+    monkeypatch.setattr("ratrixcam_calibrate.read_camera_inventory", lambda: None)
 
 
 def an_entry(**changes: object) -> CameraCalibration:
@@ -239,6 +253,84 @@ def test_the_program_stops_before_opening_any_camera_unless_the_count_matches_th
     out = capsys.readouterr().out
     assert opened == [0, 0, 0] and "A minute should have passed since the camera program was stopped" in out  # three attempts at the camera that does not open
     assert Path(calibration_path(str(config_path))).exists()
+
+
+def on_port(index: int, usb_name: str = "USB 2.0 Camera", product: int = 0x6366) -> CameraInventoryEntry:
+    """The inventory's entry for a camera at this index."""
+    location = 0x01141000 + index * 0x1000
+    return CameraInventoryEntry(
+        expected_index=index, name=usb_name, model="UVC Camera", unique_id=f"0x{location:x}0c45{product:04x}",
+        location=location, usb_name=usb_name, vendor=0x0C45, product=product, serial="", tested="",
+    )
+
+
+def calibrated_with(*cameras: CameraInventoryEntry) -> Calibration:
+    """A calibration made with these cameras on their ports."""
+    entries = [
+        an_entry(index=c.expected_index, unique_id=c.unique_id, vendor=c.vendor, product=c.product, usb_name=c.usb_name)
+        for c in cameras
+    ]
+    return Calibration(calibrated="2026-12-27 10:00:00", code_version="abc1234", config_file="cfg.json", cameras=entries)
+
+
+def test_the_camera_on_the_port_round_trips_and_a_file_without_it_still_loads(tmp_path: Path):
+    calibration = calibrated_with(on_port(0))
+    path = tmp_path / "cfg_fps_calibration.json"
+    _ = path.write_text(calibrate.calibration_json(calibration))
+    assert load_calibration(str(path)) == calibration
+    old = an_entry().model_dump(exclude={"unique_id", "vendor", "product", "usb_name"})
+    _ = path.write_text(json.dumps({"calibrated": "x", "code_version": "y", "config_file": "z", "cameras": [old]}))
+    loaded = load_calibration(str(path))
+    assert loaded is not None
+    entry = loaded.cameras[0]
+    assert (entry.unique_id, entry.vendor, entry.product, entry.usb_name) == (None, None, None, None)
+    assert not entry.records_identity() and calibration.cameras[0].records_identity()
+
+
+def test_each_entry_records_the_camera_the_inventory_has_at_its_index(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    config, config_path = make_config(tmp_path)
+    config.cameras.append(config.cameras[0].model_copy(update={"view": "cam2", "position": "B"}))
+    monkeypatch.setattr("ratrixcam_calibrate.cv2.VideoCapture", lambda index: OpenableFakeCapture(fps=50, width=64, height=48))
+
+    def identities(inventory: list[CameraInventoryEntry] | None) -> list[tuple[str | None, int | None, int | None, str | None]]:
+        calibration = calibrate.calibrate(config, str(config_path), discard=0.1, measure=0.2, retry_pause=0, inventory=inventory)
+        assert [e.index for e in calibration.cameras] == [0, 1]
+        return [(e.unique_id, e.vendor, e.product, e.usb_name) for e in calibration.cameras]
+
+    first, second = on_port(0), on_port(1, usb_name="USB Camera", product=0x6369)
+    nothing = (None, None, None, None)
+    recorded = [(c.unique_id, c.vendor, c.product, c.usb_name) for c in (first, second)]
+    assert identities([second, first]) == recorded  # by expected index, not by place in the list
+    assert "camera inventory" not in capsys.readouterr().out
+    assert identities([first]) == [recorded[0], nothing]
+    assert capsys.readouterr().out.count("WARNING: the camera inventory has no entry for index 1: ") == 1
+    # a camera the USB report did not list counts as no entry: no identity is recorded
+    assert identities([first, second.model_copy(update={"vendor": None, "product": None, "usb_name": ""})]) == [recorded[0], nothing]
+    assert capsys.readouterr().out.count("WARNING: the camera inventory has no entry for index 1: ") == 1
+    assert identities(None) == [nothing, nothing]
+    assert capsys.readouterr().out.count("WARNING: the camera inventory could not be read: ") == 1  # once, for two cameras
+
+
+def test_a_camera_that_is_not_the_one_calibrated_on_its_port_is_named():
+    calibration = calibrated_with(on_port(0), on_port(1))
+    assert calibration_mismatches(calibration, [on_port(0), on_port(1)]) == []
+    # the two kinds that share vendor and product ids: only the USB name differs
+    assert calibration_mismatches(calibration, [on_port(0), on_port(1, usb_name="USB Camera")]) == [
+        "camera 2 (index 1): calibrated with 'USB 2.0 Camera' (0x0c45:0x6366), now 'USB Camera' (0x0c45:0x6366)"
+    ]
+    assert calibration_mismatches(calibration, [on_port(0, product=0x6369), on_port(1)]) == [
+        "camera 1 (index 0): calibrated with 'USB 2.0 Camera' (0x0c45:0x6366), now 'USB 2.0 Camera' (0x0c45:0x6369)"
+    ]
+    assert calibration_mismatches(calibration, [on_port(0)]) == [
+        "camera 2 (index 1): calibrated with 'USB 2.0 Camera' (0x0c45:0x6366), now no camera"
+    ]
+    without_identity = Calibration(calibrated="x", code_version="y", config_file="z", cameras=[an_entry(), an_entry(index=1)])
+    assert calibration_mismatches(without_identity, [on_port(0)]) == []
+    # the USB report failed now: a USB camera without ids is not a mismatch (the launcher warns)
+    usb_unread = on_port(1).model_copy(update={"vendor": None, "product": None, "usb_name": ""})
+    assert calibration_mismatches(calibration, [on_port(0), usb_unread]) == []
+    # and one calibrated while the USB report failed records no identity
+    assert not an_entry(usb_name="", unique_id="0x011420000c456366").records_identity()
 
 
 def test_the_launcher_keeps_the_calibration_with_the_config_copy(tmp_path: Path):
