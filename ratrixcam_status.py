@@ -37,6 +37,9 @@ CLIP_SETTLE_S = 13
 # a clip in temp modified this recently counts as open: well over the time
 # between a writer's flushes to the file, and well under CLIP_SETTLE_S
 OPEN_CLIP_WINDOW_S = 5
+# seconds: a camera whose newest found clip ended more than this long ago is
+# offline and leaves the write rates until its clips resume
+OFFLINE_AFTER_S = 3600
 
 
 class WriteRates(NamedTuple):
@@ -47,6 +50,8 @@ class WriteRates(NamedTuple):
     average: float
     conservative: float
     in_use: Literal["assumed", "average", "conservative"]
+    # the cameras that count 0 in both rates, sorted; empty until measured
+    offline_cameras: tuple[str, ...]
 
     @property
     def rate(self) -> float:
@@ -67,6 +72,9 @@ class WriteRateEstimate:
     CONSERVATIVE, its CONSERVATIVE_PERCENTILE clip size over the clip length. Every projection
     uses the rig's average rate while the save drive has more than CONSERVATIVE_BELOW_S left at
     it, and the conservative rate below that or when the save drive cannot be queried.
+    A camera whose newest found clip ended more than OFFLINE_AFTER_S ago is offline: it counts
+    0 in both rates while it is away, and once its clips resume the time it was away is left
+    out of its run time.
     Everything here runs in the launcher: the cameras are not involved."""
 
     def __init__(self, config: Config, started: datetime, now: Callable[[], datetime] = datetime.now):
@@ -76,6 +84,11 @@ class WriteRateEstimate:
         self.names: list[str] = [camera_name(config.subject_prefix, c.subjID, c.view) for c in config.cameras]
         self.found: dict[str, dict[str, int]] = {name: {} for name in self.names}  # camera name -> clip path -> size
         self.recorded_until: datetime | None = None  # the end of the newest found clip: the time the inventory covers
+        # camera name -> the end of its own newest found clip
+        self.camera_recorded_until: dict[str, datetime] = {}
+        # camera name -> seconds it was offline before clips resumed; an
+        # absence still going on is not in it
+        self.offline_s: dict[str, float] = {name: 0.0 for name in self.names}
         self._next_check: datetime | None = None  # the manifests are checked once per clip length
         self._announced: bool = False
         self._lock: threading.Lock = threading.Lock()
@@ -84,16 +97,32 @@ class WriteRateEstimate:
         """Whether every configured camera has at least one found clip."""
         return all(self.found[name] for name in self.names)
 
+    def offline_cameras(self) -> list[str]:
+        """The cameras offline now, sorted: the newest found clip ended more than
+        OFFLINE_AFTER_S ago. A camera with no found clip yet is not among them."""
+        ended_before = self.now() - timedelta(seconds=OFFLINE_AFTER_S)
+        return sorted(name for name, ended in self.camera_recorded_until.items() if ended < ended_before)
+
     def average_rate(self) -> float:
-        """The rig's bytes per second so far: all found clips over the time from the run's start
-        to the end of the newest found clip, so that gaps count against the rate and the clips
-        still being written or settling do not."""
-        recorded = (self.recorded_until - self.started).total_seconds() if self.recorded_until is not None else 0.0
-        return sum(sum(found.values()) for found in self.found.values()) / max(recorded, self.config.time_slice)
+        """The rig's bytes per second so far: the sum, over the cameras not offline now, of a
+        camera's found clips over the time from the run's start to the end of its newest found
+        clip, less the time it was offline; so that shorter gaps count against the rate and the
+        clips still being written or settling do not."""
+        offline = self.offline_cameras()
+        total = 0.0
+        for name, ended in self.camera_recorded_until.items():
+            if name in offline:
+                continue
+            recorded = (ended - self.started).total_seconds() - self.offline_s[name]
+            total += sum(self.found[name].values()) / max(recorded, self.config.time_slice)
+        return total
 
     def conservative_rate(self) -> float:
-        """The rig's rate if every camera wrote its CONSERVATIVE_PERCENTILE clip size every clip."""
-        return sum(percentile(list(found.values()), CONSERVATIVE_PERCENTILE) for found in self.found.values()) / self.config.time_slice
+        """The rig's rate if every camera not offline now wrote its CONSERVATIVE_PERCENTILE clip
+        size every clip."""
+        offline = self.offline_cameras()
+        sizes = [list(found.values()) for name, found in self.found.items() if name not in offline]
+        return sum(percentile(s, CONSERVATIVE_PERCENTILE) for s in sizes) / self.config.time_slice
 
     def rate(self, save_free_bytes: int | None) -> float:
         """The rig's rate for every projection, given the save drive's free space (None when
@@ -108,14 +137,16 @@ class WriteRateEstimate:
             self._check_manifests()
             if not self.measured():
                 assumed = write_rate(len(self.names))
-                return WriteRates(False, assumed, assumed, "assumed")
+                return WriteRates(False, assumed, assumed, "assumed", ())
             average, conservative = self.average_rate(), self.conservative_rate()
+            offline = tuple(self.offline_cameras())
             if not self._announced:
                 self._announced = True
                 print(f"Write rate measured from the run's clips: {average / 1e6:.2f} MB/s for the rig")
-            if save_free_bytes is not None and seconds_until_full(save_free_bytes, average) > CONSERVATIVE_BELOW_S:
-                return WriteRates(True, average, conservative, "average")
-            return WriteRates(True, average, conservative, "conservative")
+            # at an average of 0 (every camera offline) the drive never fills
+            if save_free_bytes is not None and (average <= 0 or seconds_until_full(save_free_bytes, average) > CONSERVATIVE_BELOW_S):
+                return WriteRates(True, average, conservative, "average", offline)
+            return WriteRates(True, average, conservative, "conservative", offline)
 
     def _check_manifests(self) -> None:
         """Once per clip length: look for every listed clip that is not in the inventory yet
@@ -136,6 +167,14 @@ class WriteRateEstimate:
                     ended = started + timedelta(seconds=self.config.time_slice)
                     if self.recorded_until is None or ended > self.recorded_until:
                         self.recorded_until = ended
+                    previous = self.camera_recorded_until.get(name)
+                    if previous is None or ended > previous:
+                        self.camera_recorded_until[name] = ended
+                        # from the end of the clip before to this one's start:
+                        # the time between the two starts less a clip length
+                        away = (started - previous).total_seconds() if previous is not None else 0.0
+                        if away > OFFLINE_AFTER_S:
+                            self.offline_s[name] += away
 
     @staticmethod
     def _listed_clips(manifest: Path) -> list[tuple[str, datetime]]:
@@ -245,11 +284,13 @@ class StatusWriter:
             self._write_failed = False
 
     @property
-    def rate(self) -> float:
+    def rate(self) -> float | None:
         """The rig's write rate now, for every projection: measured from the run's clips once
         every camera has one, conservative once the save drive has less than a day left
-        (WriteRateEstimate)."""
-        return self.rates.rate
+        (WriteRateEstimate). None when that rate is 0, as with every camera offline: the
+        launcher divides by the rate, and takes None to mean the assumed one."""
+        rate = self.rates.rate
+        return rate if rate > 0 else None
 
     @property
     def rates(self) -> WriteRates:
@@ -299,6 +340,7 @@ class StatusWriter:
                 "average_bytes_per_s": rates.average,
                 "conservative_bytes_per_s": rates.conservative,
                 "in_use": rates.in_use,
+                "offline_cameras": list(rates.offline_cameras),
             },
             "save_drive": save,
             "temp_drive": temp,
@@ -316,7 +358,13 @@ class StatusWriter:
 
     def _drive(self, path: str, rates: WriteRates) -> dict[str, object]:
         """The drive's facts and its time until full at the rate in use and at each of the
-        two rates, all from one reading of its free space."""
+        two rates, all from one reading of its free space. A rate of 0 (every camera offline,
+        or for the conservative rate 90 percent of the clips empty files) has no projection:
+        None."""
+
+        def projection(free: int, rate: float) -> int | None:
+            return round(seconds_until_full(free, rate)) if rate > 0 else None
+
         try:
             if not os.path.isdir(path):
                 raise FileNotFoundError(path)
@@ -338,11 +386,9 @@ class StatusWriter:
             "total_bytes": usage.total,
             "used_bytes": usage.used,
             "free_bytes": usage.free,
-            "seconds_until_full": round(seconds_until_full(usage.free, rates.rate)),
-            "seconds_until_full_average": round(seconds_until_full(usage.free, rates.average)),
-            # the conservative rate is 0 when 90 percent of the clips are empty
-            # files: no projection then
-            "seconds_until_full_conservative": round(seconds_until_full(usage.free, rates.conservative)) if rates.conservative > 0 else None,
+            "seconds_until_full": projection(usage.free, rates.rate),
+            "seconds_until_full_average": projection(usage.free, rates.average),
+            "seconds_until_full_conservative": projection(usage.free, rates.conservative),
         }
 
     def _clips_in_temp(self) -> tuple[int, int, int]:
