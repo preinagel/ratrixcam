@@ -14,12 +14,13 @@ import tkinter as tk
 import tkinter.font as font
 from collections.abc import Callable
 from multiprocessing import Process
-from typing import cast
+from typing import Literal, cast
 from multiprocessing.synchronize import Event
 from tkinter import messagebox
 from types import FrameType
 
 import ratrixcam_multi
+from ratrixcam_control import Control, Phase, start_control
 from ratrixcam_run_metadata import RunMetadata, save_drive_problem
 from ratrixcam_server import TRANSFER_PAUSE, TRANSFER_RETRY_WINDOW
 from ratrixcam_status import StatusWriter
@@ -51,6 +52,18 @@ class State:
         self.viewer: subprocess.Popen[bytes] | None = None  # the viewer's server, gui/serve.py, for the run
         # why the run stopped itself (temp drive nearly full); None otherwise
         self.hard_stop_reason: str | None = None
+        # Stop from the viewer page; None when it is not available
+        self.control: Control | None = None
+        self.viewer_address: str | None = None
+        # who asked for the stop being handled, and so where its questions are
+        # asked: this program's window or the viewer page; None otherwise
+        self.stop_owner: Literal["window", "page"] | None = None
+
+
+def set_phase(state: State, phase: Phase, text: str = "") -> None:
+    """Tell the viewer page, where it can stop the run, what the launcher is doing."""
+    if state.control is not None:
+        state.control.set_phase(phase, text)
 
 
 def cameras_are_distinct(config: Config) -> bool:
@@ -142,7 +155,11 @@ def status_update_loop(window: tk.Tk, state: State, status: StatusWriter, interv
     """Every preview_interval: write the status file the viewer reads, with the drive checks
     and the one-line terminal notices of the save drive's transitions that come with it. A
     temp drive that is nearly full stops the run from here: the window is closed, which ends
-    the main loop, and the poll is not scheduled again."""
+    the main loop, and the poll is not scheduled again. A stop asked for on the viewer page is
+    handled from here too, as a press of the Stop button would be; the call lasts until it is
+    settled."""
+    if state.control is not None:
+        state.control.loop_passed()
     cameras_alive = state.camera_process is not None and state.camera_process.is_alive()
     status.write(cameras_alive=cameras_alive)
     if cameras_alive and not state.stopping and state.hard_stop_reason is None and state.config is not None:
@@ -163,6 +180,15 @@ def status_update_loop(window: tk.Tk, state: State, status: StatusWriter, interv
             _ = stop_requested(state, None)
             close_window(window)
             return
+    if state.control is not None and state.control.take_stop():
+        try:
+            if stop_recording(state, window, "page"):
+                return
+        except Exception as e:
+            # the poll must go on whatever happens here: it carries the status
+            # file and the hard stop
+            print(f"ERROR: the stop from the viewer page failed: {e}; recording goes on")
+            set_phase(state, "recording")
     _ = window.after(interval_ms, status_update_loop, window, state, status, interval_ms)
 
 
@@ -240,6 +266,13 @@ def stop_viewer(state: State) -> None:
     state.viewer = None
 
 
+def stop_control(state: State) -> None:
+    """End the control server, just before the viewer's."""
+    if state.control is not None:
+        state.control.stop()
+        state.control = None
+
+
 REPLACE_SSD_CHOICES = {"SSD Ready": "ready", "Abort Run": "abort", "Continue Run": "continue"}
 STOP_BANNER = "=" * 72  # printed before the stop click's lines, so they can be found in the log
 
@@ -249,8 +282,9 @@ CHECK_PAUSE = 0.7  # seconds the dialog shows "Checking the drive..." so that a 
 
 def stop_requested(state: State, window: tk.Tk | None) -> bool:
     """Every way a running recording is stopped comes through here: the stop button and the
-    window's close box (window given: the Replace SSD dialog can be shown), Ctrl-C and
-    SIGTERM (no window: no dialog). The save drive is checked; a drive that passes means
+    window's close box (window given: the Replace SSD dialog can be shown), the viewer page
+    (window given and state.stop_owner "page": the page asks in place of the dialog), Ctrl-C
+    and SIGTERM (no window: no dialog). The save drive is checked; a drive that passes means
     the shutdown proceeds. One that fails means the dialog, where given, decides between
     SSD Ready, Abort Run and Continue Run; without a dialog the run is aborted. Returns
     True when the shutdown is to proceed, with state.abort saying how, False when the
@@ -267,6 +301,7 @@ def stop_requested(state: State, window: tk.Tk | None) -> bool:
     if config is None:
         return True
     state.stopping = True
+    set_phase(state, "checking", "Checking the save drive")
     try:
         problem = save_drive_problem(config)
         if problem is None:
@@ -280,7 +315,11 @@ def stop_requested(state: State, window: tk.Tk | None) -> bool:
         # SSD Ready re-runs the check inside the dialog, never the cached result; the
         # dialog returns 'ready' only once a check has passed
         rate = state.run_metadata.status.rate if state.run_metadata is not None else None
-        choice = replace_ssd_dialog(window, problem, lambda: save_drive_problem(config), config, rate)
+        if state.stop_owner == "page" and state.control is not None:
+            choice = ask_replace_ssd(state, state.control, window, problem, lambda: save_drive_problem(config), config, rate)
+        else:
+            set_phase(state, "question")  # asked in the window: the page only says so
+            choice = replace_ssd_dialog(window, problem, lambda: save_drive_problem(config), config, rate)
         if choice == "continue":
             print("Continue Run chosen: recording goes on")
             return False
@@ -305,11 +344,12 @@ def temp_time_left_text(config: Config, rate: float | None = None) -> str:
     return time_left_text(seconds_until_full(free, rate if rate is not None else write_rate(len(config.cameras))))
 
 
-def replace_ssd_text(problem: str, config: Config, rate: float | None = None) -> str:
-    """The body of the Replace SSD dialog for this problem."""
+def replace_ssd_text(problem: str, config: Config, rate: float | None = None, meanwhile: str = "while this window is up") -> str:
+    """The body of the Replace SSD dialog for this problem, and of the same question on the
+    viewer page, which words `meanwhile` its own way."""
     return (
         f"{problem}\n\n"
-        "This drive cannot take the files waiting in the temp folder. Recording continues while this window is up.\n"
+        f"This drive cannot take the files waiting in the temp folder. Recording continues {meanwhile}.\n"
         "Eject it and mount a drive with enough space at the same path, then press SSD Ready.\n"
         "Abort Run ends the run with every file left in the temp folder.\n"
         f"Continue Run returns to recording; the temp drive has room for {temp_time_left_text(config, rate)} more."
@@ -378,6 +418,110 @@ def replace_ssd_dialog(
     return choice["value"]
 
 
+def page_tick(state: State, window: tk.Tk) -> None:
+    """One turn of a wait for the viewer page: the window stays alive and the status file is
+    written, as the poll would, which waits for this stop to be settled."""
+    window.update()
+    if state.control is not None:
+        state.control.loop_passed()
+    if state.run_metadata is not None:
+        cameras_alive = state.camera_process is not None and state.camera_process.is_alive()
+        state.run_metadata.status.write(cameras_alive=cameras_alive)
+
+
+def await_page_answer(state: State, control: Control, window: tk.Tk) -> str:
+    """Block until the open question has its answer from the page. No timeout: a page that is
+    closed answers nothing, recording goes on, and any page opened later shows the question."""
+    while True:
+        answer = control.take_answer()
+        if answer is not None:
+            return answer
+        page_tick(state, window)
+        time.sleep(0.1)
+
+
+def say_question_is_on_page(state: State) -> None:
+    print(f"Waiting for an answer on the viewer page: {state.viewer_address}  (Ctrl-C here ends the run without it)")
+
+
+def ask_replace_ssd(
+    state: State, control: Control, window: tk.Tk, problem: str, check: Callable[[], str | None], config: Config, rate: float | None = None
+) -> str:
+    """replace_ssd_dialog's counterpart on the viewer page, for a stop that came from there:
+    the same text and choices, SSD Ready checking again in place, and the same results. The
+    status file's message carries the problem while the question is open."""
+
+    def announce(found: str) -> None:
+        if state.run_metadata is not None:
+            message = f"Stop requested, save drive check failed: {found}. Recording goes on until this is answered on the viewer page"
+            state.run_metadata.status.write(cameras_alive=True, message=message, force=True)
+
+    def text(found: str) -> str:
+        return replace_ssd_text(found, config, rate, meanwhile="until you answer")
+
+    control.ask("replace_ssd", text(problem), tuple((value, label) for label, value in REPLACE_SSD_CHOICES.items()))
+    announce(problem)
+    say_question_is_on_page(state)
+    checks = 0
+    while True:
+        answer = await_page_answer(state, control, window)
+        if answer != "ready":
+            break
+        checks += 1
+        control.start_check()
+        _ = wait_until(lambda: False, CHECK_PAUSE, lambda: page_tick(state, window))
+        found = check()
+        if found is None:
+            break
+        print(f"SSD Ready pressed, save drive check failed again: {found}")
+        control.restate(text(found), f"Checked {checks} time(s), last at {dt.datetime.now():%H:%M:%S}: still {found}")
+        announce(found)
+    if state.run_metadata is not None:
+        state.run_metadata.status.write(cameras_alive=True, message="", force=True)
+    return answer
+
+
+def cameras_off_confirmed(state: State, window: tk.Tk) -> bool:
+    """The 'are you sure' of a stop with no cameras running, asked where the stop came from."""
+    if state.stop_owner == "page" and state.control is not None:
+        state.control.ask("cameras_off", "Cameras appear to be off already. Are you sure?", (("yes", "Yes"), ("no", "No")))
+        say_question_is_on_page(state)
+        return await_page_answer(state, state.control, window) == "yes"
+    set_phase(state, "question")
+    return messagebox.askquestion("Cameras appear to be off already", "Are you sure?", icon="warning") != "no"
+
+
+def stop_recording(state: State, window: tk.Tk, owner: Literal["window", "page"] = "window") -> bool:
+    """The stop button, the window's close box and the viewer page's Stop. With the cameras
+    running, the save drive is checked instead of asking 'are you sure' (stop_requested); with
+    no cameras running, the old 'are you sure' question is all there is to ask. Returns
+    whether the run stops: the window is then closed, which ends the main loop. While a stop
+    from the page is being handled the window's is ignored, and the other way round."""
+    previous = state.stop_owner
+    if previous is not None and "page" in (owner, previous):
+        if owner == "window":
+            print("A stop from the viewer page is being handled: answer it there, or press Ctrl-C here to end the run")
+        return False
+    state.stop_owner = owner
+    try:
+        cameras_running = state.camera_process is not None and state.camera_process.is_alive()
+        if owner == "page" or (cameras_running and not state.stopping):
+            print(STOP_BANNER)
+        if owner == "page":
+            print("Stop pressed on the viewer page")
+        if not cameras_running:
+            proceed = cameras_off_confirmed(state, window)
+        else:
+            proceed = stop_requested(state, window)
+    finally:
+        state.stop_owner = previous
+    if proceed:
+        close_window(window)
+    elif previous is None:
+        set_phase(state, "recording")
+    return proceed
+
+
 def create_recording_window(state: State, bgcolor: str, config: Config, viewer_address: str | None) -> tk.Tk:
     """The small window that owns the run: it says the cameras are running, where the viewer
     is, and carries the Stop button. The stills and the accounting are the viewer's; the
@@ -402,24 +546,10 @@ def create_recording_window(state: State, bgcolor: str, config: Config, viewer_a
         # window, which must be complete by then
         _ = window.after(0, status_update_loop, window, state, state.run_metadata.status, int(config.preview_interval * 1000))
 
-    def stop_recording():
-        """The stop button, and the window's close box. With the cameras running, the save
-        drive is checked instead of asking 'are you sure' (stop_requested); with no cameras
-        running, the old 'are you sure' question is all there is to ask."""
-        if state.camera_process is None or not state.camera_process.is_alive():
-            confirmation = messagebox.askquestion(
-                "Cameras appear to be off already", "Are you sure?", icon="warning"
-            )
-            if confirmation == "no":
-                return
-        else:
-            if not state.stopping:
-                print(STOP_BANNER)
-            if not stop_requested(state, window):
-                return
-        close_window(window)
+    def stop_pressed() -> None:
+        _ = stop_recording(state, window)
 
-    window.protocol("WM_DELETE_WINDOW", stop_recording)  # the close box takes the same path as the button
+    window.protocol("WM_DELETE_WINDOW", stop_pressed)  # the close box takes the same path as the button
 
     tk.Button(
         window,
@@ -430,7 +560,7 @@ def create_recording_window(state: State, bgcolor: str, config: Config, viewer_a
         height=3,
         width=19,
         font=button_font,
-        command=stop_recording,
+        command=stop_pressed,
     ).pack(padx=32, pady=(0, 20))
 
     # on top, so that a full-screen viewer does not hide the Stop button
@@ -522,6 +652,7 @@ def graceful_shutdown(state: State, stop_event: Event, abort_event: Event):
         print("No camera process to stop")
         if state.run_metadata is not None and state.run_metadata.terminal_log is not None:
             state.run_metadata.terminal_log.stop()
+        stop_control(state)
         stop_viewer(state)
         return
 
@@ -532,13 +663,20 @@ def graceful_shutdown(state: State, stop_event: Event, abort_event: Event):
         abort_event.set()  # before the stop, so a server reaching its shutdown sees the abort at once
     stop_event.set()
     status = state.run_metadata.status if state.run_metadata is not None else None
-    if status is not None:
-        status.write(cameras_alive=True, state="aborted" if state.abort else "stopping", force=True)
-
     cause = "Temp drive nearly full.\n" if state.hard_stop_reason is not None else ""
+
+    def begin_phase(name: Phase, text: str, cameras_alive: bool) -> None:
+        """Give the viewer page the stopping window's text, on one line. Once per phase and not
+        in the tick, which goes on after the collection has written its final message."""
+        message = " ".join((cause + text).split())
+        set_phase(state, name, message)
+        if status is not None:
+            status.write(cameras_alive=cameras_alive, state="aborted" if state.abort else "stopping", message=message, force=True)
 
     def tick(text: str, cameras_alive: bool) -> None:
         stopping.show(cause + text)
+        if state.control is not None:
+            state.control.loop_passed()
         if status is not None:
             status.write(cameras_alive=cameras_alive)  # at most once per preview interval
 
@@ -552,6 +690,7 @@ def graceful_shutdown(state: State, stop_event: Event, abort_event: Event):
         else f"{verb}.\nStopping the cameras and waiting for the clips in transfer to finish or give up\n"
         + f"(up to {time_left_text(TRANSFER_RETRY_WINDOW + TRANSFER_PAUSE)})."
     )
+    begin_phase("stopping", phase, True)
     if not wait_until(lambda: not camera_process.is_alive(), timeout, lambda: tick(phase, camera_process.is_alive())):
         print("ratrixcam IO: timed out waiting for child processes to terminate, killing")
         camera_process.kill()
@@ -567,6 +706,9 @@ def graceful_shutdown(state: State, stop_event: Event, abort_event: Event):
             if state.abort
             else "Moving the run's files to the save drive; the terminal shows the details."
         )
+        begin_phase("collecting", phase, False)
+        if state.control is not None:
+            state.control.remove_file()  # before the loose files of temp are gathered
         failure: list[Exception] = []
 
         def collect():
@@ -582,6 +724,8 @@ def graceful_shutdown(state: State, stop_event: Event, abort_event: Event):
             print(f"WARNING: run metadata collection failed: {failure[0]}")
 
     stopping.close()
+    set_phase(state, "ended")
+    stop_control(state)
     stop_viewer(state)  # after the temp folder is gone: the viewer has shown the run-ended screen by now
     sys.exit(0)
 
@@ -695,6 +839,9 @@ def main():
     if viewer is not None:
         state.viewer, address = viewer
         print(f"Viewer: {address}")
+        state.viewer_address = address
+        # before the browser opens, so that the page finds the control file
+        state.control = start_control(config.temp_path, state.run_metadata.run_id, address)
         _ = webbrowser.open(address)
 
     state.current_window = create_recording_window(state, bgcolor, config, address)

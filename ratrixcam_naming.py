@@ -31,6 +31,7 @@ NOTES_TEMPLATE = "Notes for this recording run (free text; edit by hand).\n"
 MANIFESTS_DIRNAME = "manifests"
 MANIFEST_SUFFIX = "_manifest.csv"
 STATUS_FILENAME = "ratrixcam_status.json"  # written in the temp folder for the viewer; see ratrixcam_status
+CONTROL_FILENAME = "ratrixcam_control.json"  # in the temp folder while the run can be stopped from the viewer page; see ratrixcam_control
 
 
 def code_version(anchor: Path | None = None) -> str:

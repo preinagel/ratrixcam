@@ -14,9 +14,18 @@
     <button id="layout-btn" type="button" title="strict: all eight positions keep their place; compact: empty rows and columns are dropped">Layout: strict</button>
   </div>
   <span id="machine"></span>
-  <span id="clock"></span>
+  <div class="right">
+    <span id="clock"></span>
+    <span id="stop-unavailable" hidden></span>
+    <button id="stop-btn" type="button" hidden>Stop Recording</button>
+  </div>
 </div>
 <div id="banners"></div>
+<div id="stop-panel" hidden>
+  <div id="stop-text"></div>
+  <div id="stop-note"></div>
+  <div id="stop-choices"></div>
+</div>
 <main id="grid-wrap"><div id="grid"></div></main>
 <section id="accounting"></section>
 <section id="ended" hidden>

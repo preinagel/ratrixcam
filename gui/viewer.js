@@ -1,13 +1,15 @@
 "use strict";
 
 // ratrixcam passive viewer. Reads the temp folder that serve.py exposes at /temp/ and shows
-// the camera stills and the run accounting. Never writes anything.
+// the camera stills and the run accounting. Never writes anything. Stop, and the answers to the
+// questions of a stop, go to the camera program's own control server (ratrixcam_control.py).
 
 const TEMP = "/temp/";
 const METADATA_DIR = "ratrixcam_run_metadata";
 const STILLS_DIR = "status";
 const STATUS_FILENAME = "ratrixcam_status.json"; // written by the camera program (ratrixcam_status.py)
-const OFFLINE_IMAGE = "offline_status.png";
+const CONTROL_FILENAME = "ratrixcam_control.json"; // the control server's port and token (ratrixcam_control.py)
+const OFFLINE_IMAGE ="offline_status.png";
 
 // camera positions on the display: A B | E F over C D | G H; grid column 2 is the gap
 const POSITIONS = { A: [0, 0], B: [0, 1], E: [0, 3], F: [0, 4], C: [1, 0], D: [1, 1], G: [1, 3], H: [1, 4] };
@@ -29,6 +31,10 @@ const ALARM_S = 3600; // red (alarm): space for less than an hour
 // them, its drive figures are stale
 const STALE_INTERVALS = 2;
 
+const CONTROL_INTERVAL_MS = 1000; // between two looks at the control server's state
+const CONTROL_TIMEOUT_MS = 5000; // it answers from memory: slower than this, it is not there
+const OTHER_WAYS = "use the ratrixcam window, or Ctrl-C in the terminal";
+
 const LAST = "/last/"; // serve.py keeps the last status file it served, for after cleanup
 
 const state = {
@@ -42,8 +48,17 @@ const state = {
   layout: "strict",
   tempSeen: false, // the temp folder has answered at least once
   tempGone: null, // Date the temp folder disappeared, or null
-  shutdown: null, // {kind: "stopping" | "aborted" | "ended" | "silent", since: Date}
+  shutdown: null, // {kind: "stopping" | "aborted" | "ended" | "silent", since: Date, message}
   lastTried: false, // /last/ was tried once, because the temp folder was never seen
+  runId: null, // from the first status file read
+  control: null, // contents of the control file: {run_id, port, token}
+  controlTried: false, // the control file was looked for at least once
+  launcher: null, // the control server's last answer to GET /state; null while it gives none
+  polling: false, // a GET /state is under way
+  sending: false, // a stop or an answer is under way
+  sent: 0, // how many were sent: a state asked for before the last one is out of date
+  confirming: false, // Stop was pressed and waits for its confirmation
+  stopError: "", // why the last stop or answer did not get through
 };
 
 // ---------- fetch helpers ----------
@@ -91,6 +106,12 @@ function fmtDHM(seconds) {
   const hours = Math.floor((seconds % 86400) / 3600);
   const mins = Math.floor((seconds % 3600) / 60);
   return `${days} d ${hours} h ${mins} min`;
+}
+
+// minutes and seconds, for the seconds counted during a shutdown
+function fmtElapsed(seconds) {
+  seconds = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(seconds / 60)}:${pad2(seconds % 60)}`;
 }
 
 // at most three digits, in the unit that makes that possible
@@ -228,7 +249,7 @@ function fitToWindow() {
   const hasGap = grid.dataset.gap === "1";
   const pad = 2 * (parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--pad")) || 8);
   const availW = window.innerWidth - pad - 4;
-  const availH = window.innerHeight - el("topbar").offsetHeight - el("banners").offsetHeight - el("accounting").offsetHeight - pad - 10;
+  const availH = window.innerHeight - el("topbar").offsetHeight - el("banners").offsetHeight - el("stop-panel").offsetHeight - el("accounting").offsetHeight - pad - 10;
   const wByWidth = availW / (nCols + TILE_GAP * (nCols - 1) + (hasGap ? BLOCK_GAP : 0));
   let w = wByWidth;
   for (let i = 0; i < 4; i++) {
@@ -308,12 +329,24 @@ function runState() {
   return run && typeof run.state === "string" ? run.state : null;
 }
 
-// what the shutdown banner should say: python's run.state when it exists; otherwise, while
-// every camera is offline, the viewer's own reading
+// python's run.message: the phase of a shutdown, or what a stop is waiting for
+function runMessage() {
+  const run = state.status && state.status.run;
+  return run && run.message ? String(run.message) : "";
+}
+
+// what the shutdown banner should say: python's run.state when it exists, or the control
+// server's phase when the status file could not be written (a full temp drive); otherwise,
+// while every camera is offline, the viewer's own reading
 function checkShutdown() {
   const reported = runState();
   if (reported && reported !== "running") {
-    state.shutdown = { kind: reported, since: state.statusWritten };
+    state.shutdown = { kind: reported, since: parseLocalTime(state.status.run.stopping_since) || state.statusWritten, message: runMessage() };
+    return;
+  }
+  const live = state.launcher;
+  if (live && (live.phase === "stopping" || live.phase === "collecting")) {
+    state.shutdown = { kind: "stopping", since: parseLocalTime(live.stopping_since), message: live.phase_text };
     return;
   }
   const all = state.cameras.length > 0 && state.cameras.every((c) => c.offline);
@@ -374,8 +407,159 @@ async function pollStatus() {
   if (run) {
     const d = parseLocalTime(run.started);
     if (d) state.runStarted = d;
+    // another run than the one this page was loaded for: start over with its config and token
+    if (state.runId && run.run_id && run.run_id !== state.runId) { location.reload(); return; }
+    state.runId = run.run_id || state.runId;
   }
 }
+
+// ---------- stopping the run ----------
+
+// The camera program decides everything: the page sends the operator's clicks and shows the
+// state the control server reports. A refused request is never repeated by the page itself.
+
+async function loadControl() {
+  let info = null;
+  try { info = await fetchJSON(TEMP + CONTROL_FILENAME); } catch (e) { /* no control server, or not yet */ }
+  state.control = info && info.schema === 1 && info.port && info.token ? info : null;
+  state.controlTried = true;
+}
+
+async function controlFetch(method, path, body) {
+  const headers = { "X-Ratrixcam-Token": state.control.token };
+  if (body) headers["Content-Type"] = "application/json";
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), CONTROL_TIMEOUT_MS);
+  try {
+    const r = await fetch(`http://127.0.0.1:${state.control.port}${path}`, {
+      method, headers, cache: "no-store", signal: abort.signal, body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: r.status, content: await r.json() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pollControl() {
+  if (state.polling || state.sending || !state.tempSeen || runEnded()) return;
+  state.polling = true;
+  const sent = state.sent;
+  let launcher = null;
+  try {
+    if (!state.control) await loadControl();
+    if (state.control) {
+      const r = await controlFetch("GET", "/state");
+      if (r.status === 200) launcher = r.content;
+      else if (r.status === 403) state.control = null; // another run's token: read the file again
+    }
+  } catch (e) { /* no answer: launcher stays null */ }
+  state.polling = false;
+  if (sent === state.sent) state.launcher = launcher;
+  renderStop();
+}
+
+async function sendControl(path, body) {
+  if (state.sending || !state.control) return;
+  state.sending = true;
+  state.sent++;
+  state.confirming = false;
+  state.stopError = "";
+  renderStop();
+  try {
+    const r = await controlFetch("POST", path, body);
+    // a page left over from an earlier run: show the present one, and let the operator click again
+    if (r.status === 403) { location.reload(); return; }
+    // 409: a stop, or another page's answer, came first; the state says what is happening
+    if (r.status === 202 || r.status === 409) {
+      state.launcher = r.content;
+      // the check starts a moment after the answer: show it at once
+      if (r.status === 202 && body.value === "ready" && r.content.question) r.content.question.checking = true;
+      setTimeout(pollControl, 300);
+    } else state.stopError = `The camera program refused the request (${r.status}): ${OTHER_WAYS}`;
+  } catch (e) {
+    state.stopError = `The camera program did not answer. If the run does not stop, ${OTHER_WAYS}`;
+  } finally {
+    state.sending = false;
+  }
+  renderStop();
+}
+
+// seconds since the camera program's main thread was last heard of, when that is too long: the
+// control server answers on a thread of its own even while the main thread hangs on a drive
+function launcherStuck() {
+  const age = state.launcher ? state.launcher.loop_age_s : 0;
+  return age > Math.max(10, 3 * previewInterval()) ? Math.round(age) : 0;
+}
+
+// what the panel shows: {text, note, choices: [{label, disabled, click}]}, or null
+function stopPanel() {
+  const live = state.launcher;
+  const stuck = launcherStuck();
+  const note = [state.stopError, stuck ? `The camera program has been busy for ${stuck} s; it may be waiting for a drive` : ""];
+  if (live && live.question) {
+    const q = live.question;
+    note.unshift(q.checking ? "Checking the drive..." : q.note);
+    const choices = q.choices.map((c) => ({
+      label: c.label, disabled: q.checking || state.sending, click: () => sendControl("/choice", { id: q.id, value: c.value }),
+    }));
+    return { text: q.text, note, choices };
+  }
+  if (live && live.phase === "question") return { text: "A stop is waiting for an answer in the ratrixcam window", note, choices: [] };
+  if (live && live.phase === "checking") return { text: live.phase_text || "Stop requested", note, choices: [] };
+  if (state.confirming && live && live.phase === "recording") {
+    return {
+      text: "Stop recording on all cameras?", note, choices: [
+        { label: "Stop Recording", disabled: state.sending, click: () => sendControl("/stop", {}) },
+        { label: "Cancel", disabled: false, click: () => { state.confirming = false; renderStop(); } },
+      ],
+    };
+  }
+  if (state.sending) return { text: "Sending the request to the camera program", note, choices: [] };
+  return state.stopError || stuck ? { text: "", note, choices: [] } : null;
+}
+
+function renderStop() {
+  const reported = runState();
+  const running = state.tempSeen && !runEnded() && (!reported || reported === "running");
+  const live = state.launcher;
+  const recording = !!live && live.phase === "recording";
+  if (!recording) state.confirming = false;
+  el("stop-btn").hidden = !running || !live;
+  el("stop-btn").disabled = !recording || state.confirming || state.sending;
+  const unavailable = running && state.controlTried && !live && !state.sending;
+  el("stop-unavailable").hidden = !unavailable;
+  el("stop-unavailable").textContent = `Stop is not available here: ${OTHER_WAYS}`;
+
+  const panel = running ? stopPanel() : null;
+  const box = el("stop-panel");
+  const note = panel ? panel.note.filter(Boolean).join("\n") : "";
+  const sig = panel ? JSON.stringify([panel.text, note, panel.choices]) : "";
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.hidden = !panel;
+  el("stop-text").textContent = panel ? panel.text : "";
+  el("stop-note").textContent = note;
+  // the buttons are replaced only when they change, so that a changing text does not take one
+  // away in the middle of a click; the question's id is part of what a button does
+  const choices = panel ? panel.choices : [];
+  const choicesSig = JSON.stringify([live && live.question ? live.question.id : null, choices]);
+  const row = el("stop-choices");
+  if (row.dataset.sig !== choicesSig) {
+    row.dataset.sig = choicesSig;
+    row.textContent = "";
+    for (const c of choices) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = c.label;
+      button.disabled = c.disabled;
+      button.addEventListener("click", c.click);
+      row.appendChild(button);
+    }
+  }
+  fitToWindow();
+}
+
+// ---------- drive figures ----------
 
 // written, if the status file written then is stale at now, else null
 function staleSince(written, now, intervalS) {
@@ -498,13 +682,17 @@ function renderBanners() {
     // the program is stopping or has stopped: its drive warnings no longer apply
     const when = state.shutdown.since ? fmtWhen(state.shutdown.since) : "start";
     const kind = state.shutdown.kind;
-    if (kind === "stopping") banners.push({ cls: "info", head: `Recording stopped at ${when}`, body: "Shutting down" });
-    else if (kind === "aborted") banners.push({ cls: "info", head: `Run aborted at ${when}`, body: "" });
+    const elapsed = state.shutdown.since ? `Elapsed ${fmtElapsed((new Date() - state.shutdown.since) / 1000)}` : "";
+    const phase = [state.shutdown.message, elapsed].filter(Boolean).join("  ");
+    if (kind === "stopping") banners.push({ cls: "info", head: `Recording stopped at ${when}`, body: phase || "Shutting down" });
+    else if (kind === "aborted") banners.push({ cls: "info", head: `Run aborted at ${when}`, body: phase });
     else if (kind === "ended") banners.push({ cls: "info", head: "Recording run ended", body: "" });
     else banners.push({ cls: "alarm", head: `NO STILL FROM ANY CAMERA SINCE ${when}`, body: "The camera program has not reported a shutdown" });
   } else {
     const drive = driveWarning();
     if (drive) banners.push(drive);
+    // a stop waiting for its answer, on a page that cannot show the question itself
+    if (runMessage() && !state.launcher) banners.push({ cls: "alarm", head: "STOP WAITING FOR AN ANSWER", body: runMessage() });
   }
   if (!state.tempSeen) {
     banners.push({ cls: "info", head: "Temp folder not found", body: "No run in progress?" });
@@ -563,6 +751,7 @@ async function tick() {
   await pollTemp();
   renderEnded();
   if (!runEnded()) { renderAccounting(); renderBanners(); }
+  renderStop();
 }
 
 async function main() {
@@ -570,12 +759,15 @@ async function main() {
   el("layout-btn").addEventListener("click", () => setLayout(state.layout === "strict" ? "compact" : "strict"));
   el("layout-btn").textContent = `Layout: ${state.layout}`;
   window.addEventListener("resize", fitToWindow);
+  el("stop-btn").addEventListener("click", () => { state.confirming = true; state.stopError = ""; renderStop(); });
 
   try { await loadConfig(); } catch (e) { state.config = null; }
   buildTiles();
   await tick();
   fitToWindow();
   setInterval(tick, previewInterval() * 1000);
+  await pollControl();
+  setInterval(pollControl, CONTROL_INTERVAL_MS);
   // the config is re-read occasionally in case the viewer was opened before the run started
   setInterval(async () => {
     if (state.config || state.tempGone) return;

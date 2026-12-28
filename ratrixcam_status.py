@@ -242,6 +242,8 @@ class StatusWriter:
         self.write_rate: WriteRateEstimate = WriteRateEstimate(config, started)
         self.state: str = "running"
         self.message: str = ""
+        # when the stop began: the first write with a stopping or aborted state
+        self.stopping_since: datetime | None = None
         # the file's `recording` key; the launcher clears it at the hard stop
         # for a nearly full temp drive
         self.recording: bool = True
@@ -262,6 +264,8 @@ class StatusWriter:
                 return
             if state is not None:
                 self.state = state
+                if state in ("stopping", "aborted") and self.stopping_since is None:
+                    self.stopping_since = datetime.now()
             if message is not None:
                 self.message = message
             now = time.monotonic()
@@ -302,7 +306,8 @@ class StatusWriter:
         return self.write_rate.rates(save_free)
 
     def snapshot(self, cameras_alive: bool) -> dict[str, object]:
-        """The file's content now, every field present."""
+        """The file's content now, every field present but run.stopping_since, which joins once
+        a stop has begun."""
         rates = self.rates
         save = self._drive(self.config.save_path, rates)
         temp = self._drive(self.config.temp_path, rates)
@@ -334,6 +339,7 @@ class StatusWriter:
                 "state": self.state,
                 "message": self.message,
                 "machine_name": self.config.machine_name or platform.node(),
+                **({"stopping_since": format_time(self.stopping_since)} if self.stopping_since is not None else {}),
             },
             "write_rate": {
                 "measured": rates.measured,
