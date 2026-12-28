@@ -141,7 +141,8 @@ def frame_times_filename(clip_filename_: str) -> str:
     """The name of the frame-time file that goes with a clip, its companion wherever the clip
     goes: transferred with it, carried by the collection, copied beside its compressed copy
     and deleted with the raw clip. Its header line is its schema (frame, arrived, waited_s,
-    worked_s, kind): readers take columns by name, since columns have been added before. A
+    worked_s, kind, y_mean): readers take columns by name, since columns have been added
+    before. A
     camera process killed mid-clip leaves a file whose last line may be cut off and that
     ends before the clip's last frame, so readers tolerate a truncated final line."""
     stem, _ = os.path.splitext(clip_filename_)

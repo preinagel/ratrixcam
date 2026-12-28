@@ -482,7 +482,7 @@ def write_frame(writer: cv2.VideoWriter, frame: MatLike, params: CameraParams, s
     writer.write(frame)
 
 
-FRAME_TIMES_HEADER = "frame,arrived,waited_s,worked_s,kind\n"  # the schema of the file named by ratrixcam_naming.frame_times_filename
+FRAME_TIMES_HEADER = "frame,arrived,waited_s,worked_s,kind,y_mean\n"  # the schema of the file named by ratrixcam_naming.frame_times_filename
 FRAME_KINDS = ("frame", "duplicate", "blank")  # a frame the camera delivered; the fillers for a hole
 
 
@@ -492,7 +492,9 @@ class FrameTimes:
     previous read's return and asking for this one, and its kind. A filler's row carries the
     nominal time of its slot and no wait or work. A gap after a long wait is a frame the
     camera or the link did not deliver; a gap after long work is a frame that was overwritten
-    while the loop was busy; the clip alone cannot tell the two apart. The header line is the
+    while the loop was busy; the clip alone cannot tell the two apart. The row of a frame
+    the still was made from also carries y_mean, the mean luminance (0 to 255) of the frame
+    as the camera delivered it; the field is empty in every other row. The header line is the
     schema: readers take columns by name. The file is written line by line as the clip grows,
     so a camera process killed mid-clip leaves one whose last line may be cut off and that
     ends before the clip's last frame; readers tolerate a truncated final line."""
@@ -506,19 +508,20 @@ class FrameTimes:
         except OSError as e:
             print(f"WARNING: could not open the frame-time file {os.path.basename(path)}: {e.strerror or e}; the clip is recorded without it")
 
-    def add(self, frame: int, arrived: float, waited: float, worked: float) -> None:
-        """A frame the camera delivered."""
+    def add(self, frame: int, arrived: float, waited: float, worked: float, y_mean: float | None = None) -> None:
+        """A frame the camera delivered; y_mean only for a frame the still was made from."""
         if self.file is None:
             return
         stamp = datetime.fromtimestamp(arrived).strftime("%Y-%m-%d %H:%M:%S.%f")
-        _ = self.file.write(f"{frame},{stamp},{waited:.4f},{worked:.4f},frame\n")
+        luminance = "" if y_mean is None else f"{y_mean:.1f}"
+        _ = self.file.write(f"{frame},{stamp},{waited:.4f},{worked:.4f},frame,{luminance}\n")
 
     def add_filler(self, frame: int, slot: float, kind: str) -> None:
         """A filler written for a slot no frame arrived in: its nominal time, and its kind."""
         if self.file is None:
             return
         stamp = datetime.fromtimestamp(slot).strftime("%Y-%m-%d %H:%M:%S.%f")
-        _ = self.file.write(f"{frame},{stamp},,,{kind}\n")
+        _ = self.file.write(f"{frame},{stamp},,,{kind},\n")
 
     def close(self) -> None:
         if self.file is not None:
@@ -826,16 +829,23 @@ def run(
                 fill(max(0, round(gap / interval) - 1))
             slot_time, in_hole, hole_fillers = now, False, 0
 
+        # once per N sec this frame becomes the still; its mean luminance is
+        # taken here, before write_frame draws the overlay onto the frame
+        still_due: bool = arrived_frames % (config.preview_interval * params.fps) == 0
+        y_mean: float | None = None
+        if still_due:
+            y_mean = cast(float, cv2.cvtColor(grabbed.frame, cv2.COLOR_BGR2GRAY).mean())
+
         overlay_text: str = camera_label + ' frame ' + str(written_frames)
         write_frame(writer_state.writer, grabbed.frame, params, current_datetime, overlay_text)
-        writer_state.times.add(written_frames, now, grabbed.waited, asked - pass_end)
+        writer_state.times.add(written_frames, now, grabbed.waited, asked - pass_end, y_mean=y_mean)
         last_written = grabbed.frame.copy()  # the duplicate filler, should the next slot stay empty
         written_frames += 1
         clip_arrived += 1
         last_arrived = pass_end = now
 
         # once per N sec, try to update the still image
-        if arrived_frames % (config.preview_interval * params.fps) == 0:
+        if still_due:
             try:
                 result = cv2.imwrite(camera_still_path, grabbed.frame)
                 if result is False:

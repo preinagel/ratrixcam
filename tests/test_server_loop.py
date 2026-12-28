@@ -233,6 +233,61 @@ def test_single_losses_are_not_filled_and_the_clip_stays_short(monkeypatch: pyte
     assert f"delivered {len(first)} frames in 1.0 s" in capsys.readouterr().out
 
 
+# ------------------------------------------------- the still frame's mean luminance
+
+def test_the_row_of_each_still_frame_carries_its_mean_luminance_and_no_other_row_does(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    # the fake camera's frames are uniform, each of its own value, which is
+    # also the frame's gray mean; the overlay is drawn at the bottom only, so
+    # the top left pixel of a written frame or a still keeps that value
+    stills: list[int] = []
+
+    def fake_imwrite(_path: str, frame: npt.NDArray[np.uint8]) -> bool:
+        stills.append(frame.item(0, 0, 0))
+        return True
+
+    monkeypatch.setattr("ratrixcam_server.cv2.imwrite", fake_imwrite)
+    # a hole of three intervals after frame 175: a duplicate and a blank
+    config, writers = run_server(monkeypatch, tmp_path, frames=230, silences={175: 0.04})
+    path = sorted(Path(config.save_path).glob("Test_subj001_cam1_*/*_frames.csv"))[0]
+    lines = path.read_text().splitlines()
+    assert lines[0] == "frame,arrived,waited_s,worked_s,kind,y_mean"
+    assert all(line.count(",") == 5 for line in lines)
+
+    clips = sidecars(config)
+    assert [len(rows) for rows in clips] == [w.frames for w in writers]
+    means: list[str] = []
+    # the arrived frames that carry a mean, counted over the run
+    paced: list[int] = []
+    arrived = 0
+    for rows, writer in zip(clips, writers):
+        for row, frame in zip(rows, writer.written):
+            if row["kind"] != "frame":
+                assert row["y_mean"] == ""  # a filler
+                continue
+            if row["y_mean"]:
+                assert row["y_mean"] == f"{frame.item(0, 0, 0)}.0"  # without the overlay's white
+                means.append(row["y_mean"])
+                paced.append(arrived)
+            arrived += 1
+    assert {"duplicate", "blank"} <= {row["kind"] for row in clips[0]}
+    assert paced == [0, 50]  # once a second at 50 fps, counted in arrived frames
+    # the stills themselves; the earlier ones are the warm-up's
+    assert means == [f"{value}.0" for value in stills[-len(means):]]
+
+
+def test_the_mean_is_the_only_field_a_still_frame_adds_to_its_row(tmp_path: Path):
+    path = tmp_path / "clip_frames.csv"
+    times = server.FrameTimes(str(path))
+    times.add(0, 1763550000.123456, 0.0310, 0.0021)
+    times.add(0, 1763550000.123456, 0.0310, 0.0021, y_mean=100.04)
+    times.add_filler(1, 1763550000.157, "duplicate")
+    times.close()
+    _, plain, still, filler = path.read_text().splitlines()
+    assert plain.endswith(",0.0310,0.0021,frame,")
+    assert still == plain + "100.0"  # to one decimal
+    assert filler.endswith(",,,duplicate,")
+
+
 def test_a_camera_without_an_entry_is_said_and_measured_instead(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     calibration = Calibration(calibrated="2026-11-19 10:00:00", code_version="x", config_file="cfg.json", cameras=[])
     _, writers = run_server(monkeypatch, tmp_path, frames=190, calibration=calibration)
